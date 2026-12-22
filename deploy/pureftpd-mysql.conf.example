@@ -1,0 +1,17 @@
+# /etc/pure-ftpd/pureftpd-mysql.conf
+# Create the read-only database user first:
+#   CREATE USER pureftpd@localhost IDENTIFIED BY 'CHANGE_ME';
+#   GRANT SELECT ON pureftpd.ftpd TO pureftpd@localhost;
+MYSQLSocket     /var/lib/mysql/mysql.sock
+MYSQLUser       pureftpd
+MYSQLPassword   CHANGE_ME
+MYSQLDatabase   pureftpd
+MYSQLCrypt      crypt
+MYSQLGetPW      SELECT Password FROM ftpd WHERE User="\L" AND status="1" AND (ipaccess = "*" OR "\R" LIKE ipaccess)
+MYSQLGetUID     SELECT Uid FROM ftpd WHERE User="\L" AND status="1" AND (ipaccess = "*" OR "\R" LIKE ipaccess)
+MYSQLGetGID     SELECT Gid FROM ftpd WHERE User="\L" AND status="1" AND (ipaccess = "*" OR "\R" LIKE ipaccess)
+MYSQLGetDir     SELECT Dir FROM ftpd WHERE User="\L" AND status="1" AND (ipaccess = "*" OR "\R" LIKE ipaccess)
+MySQLGetBandwidthUL SELECT ULBandwidth FROM ftpd WHERE User="\L" AND status="1" AND (ipaccess = "*" OR "\R" LIKE ipaccess)
+MySQLGetBandwidthDL SELECT DLBandwidth FROM ftpd WHERE User="\L" AND status="1" AND (ipaccess = "*" OR "\R" LIKE ipaccess)
+MySQLGetQTASZ   SELECT QuotaSize FROM ftpd WHERE User="\L" AND status="1" AND (ipaccess = "*" OR "\R" LIKE ipaccess)
+MySQLGetQTAFS   SELECT QuotaFiles FROM ftpd WHERE User="\L" AND status="1" AND (ipaccess = "*" OR "\R" LIKE ipaccess)

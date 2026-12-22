@@ -1,0 +1,39 @@
+#!/usr/bin/php
+<?php
+// Manages web admins: ftpadmin list | add NAME | passwd NAME | delete NAME | unblock
+declare(strict_types=1);
+if (PHP_SAPI !== 'cli' || posix_geteuid() !== 0) { fwrite(STDERR, "Run this as root.\n"); exit(1); }
+require '/opt/ftpadmin/src/lib.php';
+function ask(string $q): string {
+    fwrite(STDERR, $q);
+    $tty = stream_isatty(STDIN);
+    if ($tty) { system('stty -echo'); }
+    $v = rtrim((string) fgets(STDIN), "\r\n");
+    if ($tty) { system('stty echo'); }
+    fwrite(STDERR, "\n");
+    return $v;
+}
+[, $cmd, $name] = $argv + [1 => '', 2 => ''];
+if (!in_array($cmd, ['list', 'add', 'passwd', 'delete', 'unblock'], true) || (!in_array($cmd, ['list', 'unblock'], true) && !preg_match('/^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/', $name))) {
+    fwrite(STDERR, "Usage: ftpadmin list | add NAME | passwd NAME | delete NAME | unblock\n"); exit(2);
+}
+$pw = getenv('MYSQL_PWD');
+try {
+    $db = new PDO('mysql:unix_socket=' . config()['db_socket'] . ';dbname=ftpadmin;charset=utf8mb4', 'root', $pw !== false ? $pw : ask('MariaDB root password: '), [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_EMULATE_PREPARES => false]);
+    $exists = $db->prepare('SELECT COUNT(*) FROM admins WHERE name = ?'); $exists->execute([$name]);
+    $exists = (int) $exists->fetchColumn() > 0;
+    if ($cmd === 'list') { foreach ($db->query('SELECT name, created FROM admins ORDER BY name') as $r) { echo "{$r['name']}\t{$r['created']}\n"; } exit(0); }
+    if ($cmd === 'unblock') { $db->exec('DELETE FROM login_attempts'); echo "Sign-in unblocked.\n"; exit(0); }
+    if ($cmd === 'add' && $exists) { fwrite(STDERR, "Admin $name already exists.\n"); exit(1); }
+    if ($cmd !== 'add' && !$exists) { fwrite(STDERR, "Admin $name does not exist.\n"); exit(1); }
+    if ($cmd === 'delete') { $db->prepare('DELETE FROM admins WHERE name = ?')->execute([$name]); echo "Deleted: $name\n"; exit(0); }
+    for ($i = 0; ; $i++) {
+        if ($i >= 3) { exit(1); }
+        $p = ask("Password for web admin $name (at least 12 characters): ");
+        try { check_admin_password($p); } catch (ApiError) { fwrite(STDERR, "The password must have 12 to 72 characters.\n"); continue; }
+        if ($p !== ask('Repeat the password: ')) { fwrite(STDERR, "The passwords do not match.\n"); continue; }
+        break;
+    }
+    $db->prepare($cmd === 'add' ? 'INSERT INTO admins (password_hash, name) VALUES (?, ?)' : 'UPDATE admins SET password_hash = ? WHERE name = ?')->execute([hash_admin_password($p), $name]);
+    echo "Done: $name\n";
+} catch (PDOException $e) { fwrite(STDERR, 'Database: ' . $e->getMessage() . "\n"); exit(1); }
