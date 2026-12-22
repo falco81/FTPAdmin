@@ -156,4 +156,4 @@ To add a language, copy one dictionary in `public/assets/i18n.js` and add its bu
 
 ## License
 
-[MIT](LICENSE). The bundled fonts Bricolage Grotesque and Instrument Sans are licensed under the SIL Open Font License; their license texts are in `public/assets/`.
+[MIT](LICENSE.md). The bundled fonts Bricolage Grotesque and Instrument Sans are licensed under the SIL Open Font License; their license texts are in `public/assets/`.
