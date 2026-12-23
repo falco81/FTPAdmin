@@ -129,7 +129,18 @@ Accounts, admins and settings stay, including the host name and the addresses in
 
 The default is the folder `release/` of this repository. Another address can be set on the same page: any HTTPS folder with the same files works, for example `https://updates.example.com/ftpadmin/`. The signature is checked in the same way wherever the files come from. The server needs access to that address, and for GitHub to `raw.githubusercontent.com` and, optionally, `api.github.com`.
 
+### Updating by hand from a package
+
+`install.sh` never checks signatures. Only the online update in the interface does. A first installation, an update from a downloaded package and an update from a clone therefore always work from the command line, whatever key the package was signed with:
+
+```bash
+tar xzf ftpadmin-1.3.0.tar.gz
+bash ftpadmin-1.3.0/install.sh
+```
+
 ### Checking a package by hand
+
+This step is optional:
 
 ```bash
 openssl dgst -sha512 -verify libexec/release.pub -signature release/ftpadmin-1.3.0.tar.gz.sig release/ftpadmin-1.3.0.tar.gz
@@ -220,6 +231,18 @@ python3 tools/release.py /path/to/ftpadmin-release-private.pem
 ```
 
 3. Commit everything including `release/` and push it to `main`. From that moment servers offer the version.
+
+### Replacing the signing key
+
+If the private key is lost or leaked, create a new pair outside the repository, raise `VERSION` and add it to `CHANGELOG.md` as usual, and publish that version with the new public key:
+
+```bash
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -out /path/to/new-private.pem
+openssl pkey -in /path/to/new-private.pem -pubout -out libexec/release.pub
+python3 tools/release.py --new-key /path/to/new-private.pem
+```
+
+Servers with the old key refuse the new packages online. Update each of them once by hand; that installs the new public key and online updates work again.
 
 To add a language, copy one dictionary in `public/assets/i18n.js` and add its button to `langSwitch()` in `ui.js`.
 

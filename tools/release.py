@@ -6,6 +6,9 @@
 Takes the version from VERSION and the notes from the first entry of CHANGELOG.md. The private
 key must stay outside the repository: this script refuses to run otherwise, and refuses to
 finish when any tracked or packaged file contains a private key.
+
+After the signing key was replaced (new libexec/release.pub), add --new-key once. The list of
+releases then starts again with this version, because the older ones carry the old signature.
 """
 import gzip, hashlib, io, json, os, re, subprocess, sys, tarfile, tempfile
 from datetime import datetime, timezone
@@ -46,9 +49,11 @@ def verify(data, signature):
             fail('a signature does not match libexec/release.pub')
 
 
-if len(sys.argv) != 2:
-    fail('usage: tools/release.py PRIVATE_KEY')
-key = os.path.realpath(sys.argv[1])
+args = [a for a in sys.argv[1:] if a != '--new-key']
+new_key = len(args) < len(sys.argv) - 1
+if len(args) != 1:
+    fail('usage: tools/release.py [--new-key] PRIVATE_KEY')
+key = os.path.realpath(args[0])
 if (key + '/').startswith(ROOT + '/'):
     fail('the private key must not be inside the repository')
 if openssl('pkey', '-in', key, '-pubout').stdout != read(PUBLIC):
@@ -74,10 +79,14 @@ date, notes = m[2], [line[2:].replace('`', '') for line in m[3].splitlines()]
 
 versions = []
 if os.path.exists(OUT + '/index.json'):
-    verify(read(OUT + '/index.json'), read(OUT + '/index.json.sig'))
+    if not new_key:
+        verify(read(OUT + '/index.json'), read(OUT + '/index.json.sig'))
     versions = json.loads(read(OUT + '/index.json'))['versions']
 if any([int(x) for x in v['version'].split('.')] >= [int(x) for x in version.split('.')] for v in versions):
     fail(f'version {version} is not newer than the last release, raise VERSION')
+
+if new_key:
+    versions = []
 
 files = {}
 for f in tracked:
