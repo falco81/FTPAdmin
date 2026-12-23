@@ -1,6 +1,7 @@
 <?php
 declare(strict_types=1);
 require dirname(__DIR__) . '/src/lib.php';
+require dirname(__DIR__) . '/src/samba.php';
 
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
@@ -33,14 +34,14 @@ try {
     $signedIn = isset($_SESSION['id']);
 
     if ($action === 'session') {
-        reply(['csrf' => $_SESSION['csrf'], 'admin' => $_SESSION['name'] ?? null, 'base' => $signedIn ? config()['base_dir'] : null]);
+        reply(['csrf' => $_SESSION['csrf'], 'admin' => $_SESSION['name'] ?? null, 'base' => $signedIn ? config()['base_dir'] : null, 'samba' => $signedIn && samba_available()]);
     }
     if (!hash_equals($_SESSION['csrf'], (string) ($_SERVER['HTTP_X_CSRF_TOKEN'] ?? ''))) {
         throw new ApiError('session_expired', 401);
     }
     if ($action === 'login') {
         login(trim(text_field($in, 'name')), text_field($in, 'password'));
-        reply(['csrf' => $_SESSION['csrf'], 'admin' => $_SESSION['name'], 'base' => config()['base_dir']]);
+        reply(['csrf' => $_SESSION['csrf'], 'admin' => $_SESSION['name'], 'base' => config()['base_dir'], 'samba' => samba_available()]);
     }
     if (!$signedIn) {
         throw new ApiError('session_expired', 401);
@@ -75,6 +76,9 @@ try {
             change_own_password(text_field($in, 'current'), text_field($in, 'new'));
             reply(['ok' => true]);
         default:
+            if (str_starts_with($action, 'smb_')) {
+                reply(samba_action(substr($action, 4), $in));
+            }
             throw new ApiError('bad_request', 400);
     }
 } catch (ApiError $e) {

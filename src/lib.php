@@ -64,7 +64,7 @@ function start_session(): void
     ini_set('session.use_only_cookies', '1');
     ini_set('session.gc_maxlifetime', (string) ABSOLUTE_LIMIT);
     session_name('__Secure-ftpadmin');
-    session_set_cookie_params(['lifetime' => 0, 'path' => '/ftpadmin/', 'secure' => true, 'httponly' => true, 'samesite' => 'Strict']);
+    session_set_cookie_params(['lifetime' => 0, 'path' => '/admin/', 'secure' => true, 'httponly' => true, 'samesite' => 'Strict']);
     session_start();
     $now = time();
     if (isset($_SESSION['id'])) {
@@ -338,14 +338,16 @@ function delete_account(string $name): void
     audit('account_delete', $name);
 }
 
-/* ---------- server activity (read-only, two fixed sudo commands) ---------- */
+/* ---------- fixed commands through sudo ---------- */
 
-function run_fixed(array $cmd): ?string
+function run_fixed(array $cmd, string $input = ''): ?string
 {
-    $p = proc_open($cmd, [0 => ['file', '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes, '/', ['LC_ALL' => 'C.UTF-8', 'PATH' => '/usr/sbin:/usr/bin']);
+    $p = proc_open($cmd, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes, '/', ['LC_ALL' => 'C.UTF-8', 'PATH' => '/usr/sbin:/usr/bin']);
     if (!is_resource($p)) {
         return null;
     }
+    fwrite($pipes[0], $input);
+    fclose($pipes[0]);
     $out = stream_get_contents($pipes[1], 2_000_000);
     fclose($pipes[1]);
     return proc_close($p) === 0 ? (string) $out : null;

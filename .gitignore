@@ -1,0 +1,8 @@
+# Local settings and secrets never belong in the repository
+config.php
+*.log
+*.sql.gz
+*.tgz
+*.zip
+.DS_Store
+Thumbs.db

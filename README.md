@@ -1,23 +1,41 @@
 # FTPAdmin
 
-A small, self-hosted web interface for managing [Pure-FTPd](https://www.pureftpd.org/) virtual accounts stored in MariaDB. Dark by default, in English and Czech, with no build step and no external requests.
+A small, self-hosted web interface for a file server: [Pure-FTPd](https://www.pureftpd.org/) accounts stored in MariaDB and the complete [Samba](https://www.samba.org/) setup. Dark by default, in English and Czech, with no build step and no external requests.
 
-![Account list](docs/accounts.png)
+![Shared folders](docs/shares.png)
 
 ## Features
 
-- **Accounts:** add, edit, enable, disable and delete accounts, with a password generator
-- **Limits:** storage and file count quotas, upload and download speed, allowed address or range (`192.168.1.*`)
-- **Activity:** who is connected right now and the latest transfers
-- **History:** sign-ins and every change made in the interface
-- **Languages:** English and Czech, switched in place without reloading or losing a half-filled form
-- **Themes:** dark and light, responsive down to phones
+**FTP**
 
-| Sign-in | Edit an account |
+- Add, edit, enable, disable and delete accounts, with a password generator
+- Quotas, speed limits, allowed address or range (`192.168.1.*`)
+- Who is connected right now and the latest transfers
+
+**Samba**
+
+- **Shared folders:** create, rename, turn off or stop sharing, with read or write access per user and group, for everyone with an account, or without a password
+- Recycle bin, allowed addresses, file permissions and ownership per share; missing folders are created with matching rights
+- **Users and groups:** passwords, enabling and disabling, group membership
+- **Connections:** who is connected, open files, disconnecting a user
+- **Server:** name and workgroup, oldest protocol, NTLM, encryption, signing, start, stop and restart, log
+- **Safe changes:** every new `smb.conf` is checked with `testparm`, the previous one is kept and can be compared and restored. Comments and options the interface does not know stay in the file.
+
+**Everywhere**
+
+- History of sign-ins and every change
+- English and Czech, switched in place without losing a half-filled form
+- Dark and light theme, responsive down to phones
+
+| Edit a share | Users and groups |
 | --- | --- |
-| ![Sign-in](docs/sign-in.png) | ![Edit an account](docs/edit-account.png) |
-| **Activity** | **Light theme in Czech** |
-| ![Activity](docs/activity.png) | ![Light theme in Czech](docs/light-czech.png) |
+| ![Edit a share](docs/edit-share.png) | ![Users and groups](docs/people.png) |
+| **Connections** | **Samba server** |
+| ![Connections](docs/connections.png) | ![Samba server](docs/samba-server.png) |
+| **FTP accounts** | **FTP activity** |
+| ![FTP accounts](docs/accounts.png) | ![FTP activity](docs/activity.png) |
+| **Sign-in** | **Light theme in Czech** |
+| ![Sign-in](docs/sign-in.png) | ![Light theme in Czech](docs/light-czech.png) |
 
 ## Requirements
 
@@ -26,8 +44,9 @@ A small, self-hosted web interface for managing [Pure-FTPd](https://www.pureftpd
 - PHP 8.2 or newer with PHP-FPM, `pdo_mysql` and `mbstring`
 - MariaDB on the same machine, with a root account that signs in with a password
 - Pure-FTPd 1.0.50 or newer with MySQL support (EPEL)
+- Samba 4.17 or newer as a standalone server, optional. Without it the Samba pages stay hidden.
 
-Version 1.0 runs in production on AlmaLinux 9.9 with PHP 8.4, MariaDB 11.8 and Pure-FTPd 1.0.52. Version 1.1 was tested in a simulated environment. Both have only been used with SELinux disabled. In enforcing mode, expect to add a policy for running `sudo` from PHP-FPM.
+Version 1.0 runs in production on AlmaLinux 9.9 with PHP 8.4, MariaDB 11.8 and Pure-FTPd 1.0.52. Version 1.2 was tested in a simulated environment with Samba 4.19. SELinux was disabled in all cases. In enforcing mode, expect to add a policy for running `sudo` from PHP-FPM.
 
 ## Installation
 
@@ -61,7 +80,7 @@ cd FTPAdmin
 bash install.sh
 ```
 
-The installer asks for the MariaDB root password and for the name and password of the first web admin. It finishes with a self-check and prints the address, for example `https://nas.example.com/ftpadmin/`.
+The installer asks for the MariaDB root password and for the name and password of the first web admin. It finishes with a self-check and prints the address, for example `https://nas.example.com/admin/`.
 
 Defaults can be changed with environment variables:
 
@@ -71,16 +90,20 @@ Defaults can be changed with environment variables:
 | `FTP_UID` | `2001` | System user ID given to new accounts |
 | `FTP_GID` | `2001` | System group ID given to new accounts |
 | `FTPADMIN_HOST` | `hostname -f` | Host name used for the HTTPS redirect |
+| `SMB_ROOTS` | `/data`, `/srv` and folders shared already | Places where folders can be shared, separated by colons |
 
 ```bash
-FTP_BASE=/srv/ftp FTPADMIN_HOST=ftp.example.com bash install.sh
+FTP_BASE=/srv/ftp SMB_ROOTS=/srv:/home/shared bash install.sh
 ```
+
+The interface always uses the address `/admin/`. The address `/ftpadmin/` from older versions redirects there.
 
 ### What the installer changes
 
 - Installs the application to `/opt/ftpadmin` and its settings to `/etc/ftpadmin/config.php`
 - Creates the `ftpadmin` database and widens columns in `pureftpd.ftpd`, keeping existing accounts
 - Sets `MYSQLCrypt crypt` and enables address ranges in `/etc/pure-ftpd/pureftpd-mysql.conf`
+- Stores the places allowed for sharing in `/etc/ftpadmin/samba.json`. `smb.conf` itself changes only when you save something in the interface.
 - Adds one file each to the PHP-FPM, Apache, sudo and logrotate configuration
 - Restarts `php-fpm`, `httpd` and `pure-ftpd`
 
@@ -96,6 +119,15 @@ bash install.sh
 ```
 
 Accounts, admins and settings stay. The database password of the application is replaced on every run.
+
+## Notes on Samba
+
+- **Users** are system accounts without a shell and with a locked system password. Only accounts and groups with an ID from 1000 to 60000 can be managed.
+- **Removing a user** takes away Samba access and keeps the system account, so a later account cannot inherit its number and files.
+- **Folder permissions** still apply next to share permissions. New folders get matching access rights (ACL). For an existing folder, turn on “Also set folder permissions to match”; it only adds rights.
+- **The recycle bin** is the hidden folder `.recycle` inside the share. It is not emptied automatically.
+- **Options that can run commands or grant root**, such as `root preexec`, `include` or `admin users`, are shown but cannot be edited here.
+- **Copies of `smb.conf`** are in `/var/lib/ftpadmin-samba/backups`: the last 30 and the original.
 
 ## Managing web admins
 
@@ -115,7 +147,10 @@ ftpadmin unblock      # clear blocked sign-ins
 - Sessions end after 30 minutes without activity or 12 hours in total. Changing a password signs out all other browsers.
 - Every request carries a CSRF token, and a strict Content Security Policy allows no inline or third-party code.
 - The application has its own system user, PHP-FPM pool and database user. It cannot change or delete history.
-- `sudo` allows exactly two read-only commands: `pure-ftpwho` and `tail` on the transfer log.
+- `sudo` allows exactly two read-only commands (`pure-ftpwho` and `tail` on the transfer log) and one Samba helper.
+- The Samba helper runs as root, takes no arguments and checks every value itself, even if the web application were compromised. It knows a fixed list of operations, writes only known options, shares only folders inside `SMB_ROOTS`, follows no symbolic links and never sends password hashes out.
+- Changes made through the helper are also in the system log: `journalctl -t ftpadmin-samba`.
+- A web admin controls who can read and change files on this server. Give the role only to people you would trust with that.
 
 Folders are checked when an account is saved, so a new account cannot point outside `FTP_BASE`, not even through a symbolic link.
 
@@ -128,16 +163,18 @@ Found a vulnerability? Please [report it privately](https://github.com/falco81/F
 | “Something failed on the server” | `/var/log/ftpadmin/error.log` |
 | 403 when opening the page | Your address is outside the ranges in `Require ip` |
 | Activity is not available | `sudo -l -U ftpadmin` and `/etc/sudoers.d/ftpadmin` |
+| A Samba operation failed | `journalctl -t ftpadmin-samba` |
+| Samba pages are missing | Install Samba and run `install.sh` again |
 | An account cannot sign in | Allowed address, the switch in the list, or a password in the old format |
 
 ## Uninstalling
 
-This removes the interface and its history. FTP accounts stay in `pureftpd.ftpd`.
+This removes the interface, its history and its copies of `smb.conf`. FTP accounts, Samba users and shares stay.
 
 ```bash
 rm -f /etc/httpd/conf.d/ftpadmin.conf /etc/php-fpm.d/ftpadmin.conf /etc/sudoers.d/ftpadmin /etc/logrotate.d/ftpadmin /usr/local/sbin/ftpadmin
 systemctl restart php-fpm httpd
-rm -rf /opt/ftpadmin /etc/ftpadmin /var/lib/ftpadmin /var/log/ftpadmin
+rm -rf /opt/ftpadmin /etc/ftpadmin /var/lib/ftpadmin /var/lib/ftpadmin-samba /var/log/ftpadmin
 userdel ftpadmin
 mariadb -uroot -p -e "DROP DATABASE ftpadmin; DROP USER ftpadmin@localhost;"
 ```
@@ -147,13 +184,14 @@ mariadb -uroot -p -e "DROP DATABASE ftpadmin; DROP USER ftpadmin@localhost;"
 ```
 public/    page, API endpoint and assets, the only folder Apache serves
 src/       application logic
+libexec/   root helper for Samba
 bin/       command-line tool for web admins
 deploy/    database schema and configuration templates
 docs/      screenshots
 ```
 
-To add a language, copy one dictionary in `public/assets/i18n.js` and add its button to `langSwitch()` in `app.js`.
+To add a language, copy one dictionary in `public/assets/i18n.js` and add its button to `langSwitch()` in `ui.js`.
 
 ## License
 
-[MIT](LICENSE.md). The bundled fonts Bricolage Grotesque and Instrument Sans are licensed under the SIL Open Font License; their license texts are in `public/assets/`.
+[MIT](LICENSE). The bundled fonts Bricolage Grotesque and Instrument Sans are licensed under the SIL Open Font License; their license texts are in `public/assets/`.

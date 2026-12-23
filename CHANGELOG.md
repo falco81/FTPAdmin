@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.0 (2026-12-23)
+
+- Samba management: shared folders, users and groups, connections and open files, server settings, service control and log.
+- Every change of `smb.conf` is checked with `testparm` first. Earlier versions can be compared and restored.
+- The address changed from `/ftpadmin/` to `/admin/`. The old one redirects. Everybody has to sign in again.
+- Pages are grouped into FTP and Samba, and the interface is now called Server admin.
+
 ## 1.1.0 (2026-12-22)
 
 - The show-password button sits inside the field, so all fields share one width.

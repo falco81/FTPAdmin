@@ -1,3 +1,3 @@
-# Two fixed read-only commands, no other arguments allowed.
+# Two fixed read-only commands and the Samba helper, which takes no arguments ("") and checks its own input.
 Defaults:ftpadmin !requiretty, !syslog, !pam_session
-ftpadmin ALL=(root) NOPASSWD: /usr/sbin/pure-ftpwho -n -s, /usr/bin/tail -n 1000 /var/log/pureftpd.log
+ftpadmin ALL=(root) NOPASSWD: /usr/sbin/pure-ftpwho -n -s, /usr/bin/tail -n 1000 /var/log/pureftpd.log, /opt/ftpadmin/libexec/samba-helper ""

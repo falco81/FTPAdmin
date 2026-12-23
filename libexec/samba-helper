@@ -1,0 +1,940 @@
+#!/usr/bin/python3 -I
+"""Root helper of FTPAdmin for Samba.
+
+Runs through sudo without arguments, reads one JSON request from standard input and
+prints one JSON answer. The web application is not trusted: every value is checked here,
+only the operations in ACTIONS exist, and only known smb.conf options can be written.
+Options that can run commands or grant root (preexec, include, admin users, vfs modules
+other than recycle, ...) can never be set through this program, only kept as they are.
+"""
+import difflib, fcntl, glob, grp, hashlib, ipaddress, json, os, pwd, re, subprocess, sys, syslog, time
+
+SETTINGS = '/etc/ftpadmin/samba.json'
+STORE = '/var/lib/ftpadmin-samba'
+LOCK = '/run/ftpadmin-samba.lock'
+LOG = '/var/log/samba/log.smbd'
+KEEP_BACKUPS = 30
+MIN_ID, MAX_ID = 1000, 60000
+UNITS = ('smb', 'nmb')
+ENV = {'PATH': '/usr/sbin:/usr/bin', 'LC_ALL': 'C.UTF-8'}
+
+
+class Problem(Exception):
+    def __init__(self, key, status=422, field=None):
+        super().__init__(key)
+        self.key, self.status, self.field = key, status, field
+
+
+def run(*cmd, data=None, check=True):
+    r = subprocess.run(cmd, input=data, capture_output=True, text=True, errors='replace', env=ENV, timeout=30, cwd='/')
+    if check and r.returncode != 0:
+        raise RuntimeError(f'{cmd[0]} ended with {r.returncode}: {r.stderr.strip()[:300]}')
+    return r
+
+
+# ---------- smb.conf: edited line by line, so comments and unknown options survive ----------
+
+SYNONYMS = {
+    'writable': ('readonly', True), 'writeable': ('readonly', True), 'writeok': ('readonly', True),
+    'browsable': ('browseable', False), 'public': ('guestok', False), 'directory': ('path', False),
+    'allowhosts': ('hostsallow', False), 'denyhosts': ('hostsdeny', False), 'createmode': ('createmask', False),
+    'directorymode': ('directorymask', False), 'user': ('username', False), 'users': ('username', False),
+    'group': ('forcegroup', False), 'vfsobject': ('vfsobjects', False), 'debuglevel': ('loglevel', False),
+    'protocol': ('servermaxprotocol', False), 'maxprotocol': ('servermaxprotocol', False),
+    'minprotocol': ('serverminprotocol', False), 'smbencrypt': ('serversmbencrypt', False),
+}
+NAMES = {
+    'path': 'path', 'comment': 'comment', 'available': 'available', 'browseable': 'browseable', 'readonly': 'read only',
+    'guestok': 'guest ok', 'validusers': 'valid users', 'writelist': 'write list', 'readlist': 'read list',
+    'hostsallow': 'hosts allow', 'createmask': 'create mask', 'directorymask': 'directory mask', 'forceuser': 'force user',
+    'forcegroup': 'force group', 'vfsobjects': 'vfs objects', 'workgroup': 'workgroup', 'netbiosname': 'netbios name',
+    'serverstring': 'server string', 'serverminprotocol': 'server min protocol', 'ntlmauth': 'ntlm auth',
+    'maptoguest': 'map to guest', 'serversmbencrypt': 'server smb encrypt', 'serversigning': 'server signing',
+    'deadtime': 'deadtime', 'loglevel': 'log level', 'recycle:repository': 'recycle:repository',
+    'recycle:keeptree': 'recycle:keeptree', 'recycle:versions': 'recycle:versions', 'recycle:touch': 'recycle:touch',
+    'recycle:directory_mode': 'recycle:directory_mode', 'recycle:subdir_mode': 'recycle:subdir_mode',
+}
+RECYCLE = {'recycle:repository': '.recycle/%U', 'recycle:keeptree': 'yes', 'recycle:versions': 'yes',
+           'recycle:touch': 'yes', 'recycle:directory_mode': '0770', 'recycle:subdir_mode': '0700'}
+
+
+def truth(v):
+    return v.strip().lower() in ('yes', 'true', '1', 'on')
+
+
+def canon(key):
+    k = re.sub(r'\s+', '', key).lower()
+    return SYNONYMS.get(k, (k, False))
+
+
+class Entry:
+    def __init__(self, raw, section, kind='text', key='', value=''):
+        self.raw, self.section, self.kind, self.key, self.value = raw, section, kind, key, value
+
+
+class Config:
+    def __init__(self, text):
+        self.entries, section, pending = [], 'global', ''
+        for line in text.splitlines():
+            joined = pending + line
+            if line.rstrip().endswith('\\') and not joined.lstrip().startswith(('#', ';')):
+                pending = joined.rstrip()[:-1] + '\0'
+                continue
+            pending = ''
+            raw, flat = joined.replace('\0', '\\\n'), joined.replace('\0', ' ').strip()
+            m = re.match(r'\[([^\]]*)\]', flat)
+            if not flat or flat[0] in '#;':
+                e = Entry(raw, section)
+            elif m:
+                section = re.sub(r'\s+', ' ', m.group(1)).strip()
+                e = Entry(raw, section, 'section')
+            elif '=' in flat:
+                k, v = flat.split('=', 1)
+                key, inverted = canon(k)
+                v = v.strip()
+                e = Entry(raw, section, 'param', key, ('no' if truth(v) else 'yes') if inverted else v)
+            else:
+                e = Entry(raw, section)
+            self.entries.append(e)
+        if pending:
+            self.entries.append(Entry(pending.replace('\0', '\\\n'), section))
+
+    def text(self):
+        return '\n'.join(e.raw for e in self.entries) + '\n'
+
+    def of(self, section):
+        s = section.casefold()
+        return [e for e in self.entries if e.section.casefold() == s]
+
+    def shares(self):
+        seen = {}
+        for e in self.entries:
+            if e.kind == 'section' and e.section.casefold() != 'global':
+                seen.setdefault(e.section.casefold(), e.section)
+        return list(seen.values())
+
+    def find(self, name):
+        return next((s for s in self.shares() if s.casefold() == name.casefold()), None)
+
+    def get(self, section, key, default=''):
+        for s in dict.fromkeys((section, 'global')):
+            hit = [e.value for e in self.of(s) if e.kind == 'param' and e.key == key]
+            if hit:
+                return hit[-1]
+        return default
+
+    def put(self, section, key, value):
+        """Replace an option, append it to its section, or remove it when value is None."""
+        old = [e for e in self.of(section) if e.kind == 'param' and e.key == key]
+        if value is not None and old and old[-1].value == value:
+            return
+        if value is not None:
+            new = Entry(f'{NAMES[key]} = {value}', section, 'param', key, value)
+            if old:
+                m = re.match(r'\s*', old[-1].raw)
+                new.raw = m.group(0) + new.raw
+                self.entries.insert(self.entries.index(old[-1]), new)
+            else:
+                inside = [i for i, e in enumerate(self.entries) if e.section.casefold() == section.casefold() and e.kind != 'text']
+                if inside:
+                    prev = self.entries[inside[-1]]
+                    if prev.kind == 'param':
+                        new.raw = re.match(r'\s*', prev.raw).group(0) + new.raw
+                    self.entries.insert(inside[-1] + 1, new)
+                else:
+                    if section.casefold() != 'global':
+                        raise RuntimeError('missing section')
+                    self.entries[0:0] = [Entry('[global]', 'global', 'section'), new]
+        self.entries = [e for e in self.entries if e not in old]
+
+    def add_section(self, name):
+        if self.entries and self.entries[-1].raw.strip():
+            self.entries.append(Entry('', self.entries[-1].section))
+        self.entries.append(Entry(f'[{name}]', name, 'section'))
+
+    def rename(self, old, new):
+        for e in self.of(old):
+            if e.kind == 'section':
+                e.raw = f'[{new}]'
+            e.section = new
+
+    def remove_section(self, name):
+        self.entries = [e for e in self.entries if e.section.casefold() != name.casefold()]
+
+
+def settings():
+    with open(SETTINGS) as f:
+        s = json.load(f)
+    s['conf'] = os.path.realpath(s['conf'])
+    return s
+
+
+def load():
+    with open(settings()['conf'], encoding='utf-8', errors='surrogateescape') as f:
+        text = f.read()
+    return Config(text), hashlib.sha256(text.encode('utf-8', 'surrogateescape')).hexdigest()
+
+
+def edit(req):
+    conf, rev = load()
+    if req.get('rev') != rev:
+        raise Problem('smb_changed', 409)
+    return conf
+
+
+def backup(path):
+    os.makedirs(STORE + '/backups', mode=0o700, exist_ok=True)
+    with open(path, 'rb') as f:
+        data = f.read()
+    first = STORE + '/backups/original.conf'
+    names = [] if os.path.exists(first) else [first]
+    stamp = time.strftime('%Y%m%d-%H%M%S')
+    n = 0
+    while os.path.exists(f'{STORE}/backups/{stamp}-{n}.conf'):
+        n += 1
+    for name in names + [f'{STORE}/backups/{stamp}-{n}.conf']:
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+    dated = sorted(p for p in glob.glob(STORE + '/backups/*.conf') if p != first)
+    for p in dated[:-KEEP_BACKUPS]:
+        os.unlink(p)
+
+
+def commit(text):
+    """Check the new file with testparm, keep a backup, swap it in atomically and reload."""
+    path = settings()['conf']
+    st = os.stat(path)
+    tmp = path + '.ftpadmin-new'
+    if os.path.lexists(tmp):
+        os.unlink(tmp)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8', errors='surrogateescape') as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        r = run('testparm', '-s', '--suppress-prompt', tmp, check=False)
+        if r.returncode != 0:
+            syslog.syslog(syslog.LOG_ERR, 'testparm rejected the new configuration: ' + r.stderr[-300:].replace('\n', ' '))
+            raise Problem('smb_rejected', 422)
+        os.chown(tmp, st.st_uid, st.st_gid)
+        os.chmod(tmp, st.st_mode & 0o777)
+        backup(path)
+        os.replace(tmp, path)
+    finally:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+    run('smbcontrol', 'all', 'reload-config', check=False)
+
+
+# ---------- checks ----------
+
+def string(req, key, limit=200, field=None):
+    v = req.get(key, '')
+    if not isinstance(v, str):
+        raise Problem('bad_request', 400)
+    v = v.strip()
+    if len(v) > limit or re.search(r'[\x00-\x1f\x7f\u2028\u2029]', v) or v.endswith('\\'):
+        raise Problem('smb_text', 422, field or key)
+    return v
+
+
+def flag(req, key):
+    if not isinstance(req.get(key), bool):
+        raise Problem('bad_request', 400)
+    return req[key]
+
+
+def share_name(name):
+    if not re.fullmatch(r'[\w][\w .$-]{0,79}', name) or name != name.strip() or '  ' in name \
+            or name.casefold() in ('global', 'homes', 'printers', 'print$', 'ipc$', 'admin$', 'c$'):
+        raise Problem('smb_share_name', 422, 'name')
+    return name
+
+
+def human_user(name):
+    try:
+        u = pwd.getpwnam(name)
+    except KeyError:
+        return None
+    return u if MIN_ID <= u.pw_uid <= MAX_ID else None
+
+
+def human_group(name):
+    try:
+        g = grp.getgrnam(name)
+    except KeyError:
+        return None
+    return g if MIN_ID <= g.gr_gid <= MAX_ID else None
+
+
+def passdb():
+    """name -> flags; password hashes from pdbedit never leave this function."""
+    out = {}
+    for line in run('pdbedit', '-L', '-w').stdout.splitlines():
+        p = line.split(':')
+        if len(p) >= 6:
+            lct = re.fullmatch(r'LCT-([0-9A-Fa-f]{8})', p[5])
+            out[p[0]] = {'enabled': 'D' not in p[4], 'changed': int(lct.group(1), 16) if lct else 0}
+    return out
+
+
+def tokens(value):
+    """Samba name lists are separated by spaces, commas or semicolons, names may be quoted."""
+    found = []
+    for m in re.finditer(r'(?:[^\s,;"]|"[^"]*")+', value):
+        t = m.group(0).replace('"', '')
+        if t and t not in found:
+            found.append(t)
+    return found
+
+
+def joined(names):
+    return ' '.join(f'"{n}"' if re.search(r'[\s,;]', n) else n for n in names)
+
+
+def hosts(value, field):
+    out = []
+    for t in tokens(value):
+        try:
+            if re.fullmatch(r'(\d{1,3}\.){1,3}', t) and all(int(o) < 256 for o in t.strip('.').split('.')):
+                pass
+            elif '/' in t:
+                ipaddress.ip_network(t, strict=False)
+            else:
+                ipaddress.ip_address(t)
+        except ValueError:
+            raise Problem('smb_hosts', 422, field)
+        out.append(t)
+    return ' '.join(out)
+
+
+def mask(value, field):
+    if value and not re.fullmatch(r'0?[0-7]{3}', value):
+        raise Problem('smb_mask', 422, field)
+    return value.zfill(4) if value else None
+
+
+def folder(path, previous=None):
+    """Return the root the folder belongs to. Symbolic links and folders outside the roots are refused."""
+    if path == previous:
+        return None
+    bad = Problem('smb_path', 422, 'path')
+    if not path.startswith('/') or '%' in path or '"' in path or path != os.path.normpath(path) or path.startswith('//'):
+        raise bad
+    for root in settings()['roots']:
+        if path == root or path.startswith(root.rstrip('/') + '/'):
+            if os.path.realpath(path) != path or (os.path.lexists(path) and not os.path.isdir(path)):
+                raise bad
+            return root
+    raise bad
+
+
+def make_folder(root, path, mode):
+    """Create missing parts of the path without ever following a link. Returns True for a new folder."""
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    created = False
+    try:
+        parts = [p for p in path[len(root):].split('/') if p]
+        for i, part in enumerate(parts):
+            created = False
+            try:
+                os.mkdir(part, 0o755, dir_fd=fd)
+                created = True
+            except FileExistsError:
+                pass
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+            if created:
+                os.fchmod(fd, 0o755)  # the umask of this program is stricter
+        if created:
+            os.fchmod(fd, mode)
+        return created
+    except OSError:
+        raise Problem('smb_path', 422, 'path')
+    finally:
+        os.close(fd)
+
+
+# ---------- shares ----------
+
+MANAGED = {'path', 'comment', 'available', 'browseable', 'readonly', 'guestok', 'validusers', 'writelist', 'readlist',
+           'hostsallow', 'createmask', 'directorymask', 'forceuser', 'forcegroup', *RECYCLE}
+SPECIAL = ('homes', 'printers', 'print$')
+
+
+def describe(conf, name):
+    get = lambda k, d='': conf.get(name, k, d)
+    read_only = truth(get('readonly', 'yes'))
+    valid, write, read = tokens(get('validusers')), tokens(get('writelist')), tokens(get('readlist'))
+    guest = truth(get('guestok', 'no'))
+    grants = [{'who': w, 'write': w in write or (not read_only and w not in read)} for w in valid]
+    vfs = tokens(get('vfsobjects'))
+    other = [re.sub(r'\s*\\\n\s*', ' ', e.raw.strip()) for e in conf.of(name) if e.kind == 'param' and e.key not in MANAGED
+             and not (e.key == 'vfsobjects' and vfs == ['recycle'])]
+    path = get('path')
+    return {
+        'name': name, 'special': name.casefold() in SPECIAL, 'path': path, 'comment': get('comment'),
+        'enabled': truth(get('available', 'yes')), 'visible': truth(get('browseable', 'yes')),
+        'mode': 'selected' if valid else 'guest' if guest else 'all', 'write': not read_only, 'grants': grants,
+        # Entries that only narrow "everyone" cannot be shown as a simple choice.
+        'extra': bool(not valid and (write or read)) or bool(valid and guest),
+        'hosts': get('hostsallow'), 'createMask': get('createmask'), 'dirMask': get('directorymask'),
+        'forceUser': get('forceuser'), 'forceGroup': get('forcegroup').lstrip('+'), 'recycle': 'recycle' in vfs,
+        'other': other, 'missing': bool(path) and '%' not in path and not os.path.isdir(path),
+    }
+
+
+def principals():
+    users = passdb()
+    groups = [g for g in grp.getgrall() if MIN_ID <= g.gr_gid <= MAX_ID]
+    return users, groups
+
+
+def do_shares(req):
+    conf, rev = load()
+    users, groups = principals()
+    return {'rev': rev, 'shares': [describe(conf, s) for s in conf.shares()], 'roots': settings()['roots'],
+            'users': sorted(users), 'groups': sorted(g.gr_name for g in groups if not private(g)),
+            'included': any(e.kind == 'param' and e.key in ('include', 'configfile', 'copy') for e in conf.entries)}
+
+
+def acl(path, mode, write, grants, recursive):
+    spec = []
+    if mode == 'selected':
+        for g in grants:
+            who = g['who']
+            kind, name = ('g', who.lstrip('@+&')) if who[0] in '@+&' else ('u', who)
+            if (human_group(name) if kind == 'g' else human_user(name)):
+                spec.append(f"{kind}:{name}:{'rwX' if g['write'] else 'rX'}")
+    else:
+        spec.append('o::rwX' if write else 'o::rX')
+    if not spec:
+        return
+    args = ['setfacl', *(['-R', '-P'] if recursive else []), '-m', ','.join(spec + ['d:' + s for s in spec]), '--', path]
+    if recursive:  # may take long on a big folder, so it goes on after the answer
+        subprocess.Popen(args, env=ENV, cwd='/', start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        run(*args)
+
+
+def do_share_save(req):
+    conf = edit(req)
+    create = flag(req, 'create')
+    name = string(req, 'name', 80)
+    old = None
+    if create:
+        share_name(name)
+        if conf.find(name):
+            raise Problem('smb_share_taken', 409, 'name')
+    else:
+        old = conf.find(string(req, 'old', 80))
+        if not old:
+            raise Problem('smb_share_missing', 404)
+        if name != old:
+            share_name(name)
+            if old.casefold() in SPECIAL or (conf.find(name) or old) != old:
+                raise Problem('smb_share_taken', 409, 'name')
+    before = describe(conf, old) if old else None
+    special = bool(before and before['special'])
+
+    path = string(req, 'path', 255)
+    if len(path) > 1:
+        path = path.rstrip('/')
+    root = None
+    if not (special and path == before['path']):
+        if special:
+            raise Problem('smb_path', 422, 'path')
+        root = folder(path, before['path'] if before else None)
+        if root is None and before['missing']:
+            try:
+                root = folder(path)  # create it again when it is in an allowed place
+            except Problem:
+                pass
+
+    mode, write = req.get('mode'), flag(req, 'write')
+    if mode not in ('selected', 'all', 'guest') or not isinstance(req.get('grants'), list):
+        raise Problem('bad_request', 400)
+    users, _ = principals()
+    known = {g['who'] for g in before['grants']} if before else set()
+    grants, seen = [], set()
+    for g in req['grants'] if mode == 'selected' else []:
+        who = g.get('who') if isinstance(g, dict) else None
+        if not isinstance(who, str) or not isinstance(g.get('write'), bool) or who in seen:
+            raise Problem('bad_request', 400)
+        if who not in known and not (who.startswith('@') and human_group(who[1:])) and who not in users:
+            raise Problem('smb_principal', 422, 'grants')
+        seen.add(who)
+        grants.append({'who': who, 'write': g['write']})
+    if mode == 'selected' and not grants:
+        raise Problem('smb_nobody', 422, 'grants')
+    if mode == 'guest' and re.sub(r'\s+', '', conf.get('global', 'maptoguest', 'never')).lower() not in ('baduser', 'badpassword'):
+        raise Problem('smb_guest_off', 422, 'grants')
+
+    force_user, force_group = string(req, 'forceUser', 32), string(req, 'forceGroup', 32)
+    if force_user and force_user != (before or {}).get('forceUser') and not human_user(force_user):
+        raise Problem('smb_force', 422, 'forceUser')
+    if force_group and force_group != (before or {}).get('forceGroup') and not human_group(force_group):
+        raise Problem('smb_force', 422, 'forceGroup')
+    values = {'comment': string(req, 'comment') or None, 'createmask': string(req, 'createMask', 8), 'directorymask': string(req, 'dirMask', 8)}
+    for k, f in (('createmask', 'createMask'), ('directorymask', 'dirMask')):
+        values[k] = (values[k] or None) if before and values[k] == before[f] else mask(values[k], f)
+    allow = string(req, 'hosts', 500)
+    allow = allow if before and allow == before['hosts'] else hosts(allow, 'hosts')
+    enabled, visible, recycle, permissions = (flag(req, k) for k in ('enabled', 'visible', 'recycle', 'permissions'))
+
+    section = name
+    if create:
+        conf.add_section(name)
+    elif name != old:
+        conf.rename(old, name)
+    if not special:
+        conf.put(section, 'path', path)
+    for k, v in values.items():
+        conf.put(section, k, v)
+    conf.put(section, 'available', None if enabled else 'no')
+    conf.put(section, 'browseable', 'yes' if visible else 'no')
+    conf.put(section, 'hostsallow', allow or None)
+    if not before or force_user != before['forceUser']:
+        conf.put(section, 'forceuser', force_user or None)
+    if not before or force_group != before['forceGroup']:
+        conf.put(section, 'forcegroup', force_group or None)
+    if not before or (mode, grants if mode == 'selected' else write) != (before['mode'], before['grants'] if before['mode'] == 'selected' else before['write']):
+        conf.put(section, 'guestok', 'yes' if mode == 'guest' else 'no')
+        conf.put(section, 'validusers', joined(g['who'] for g in grants) or None)
+        conf.put(section, 'readlist', None)
+        if mode == 'selected':
+            conf.put(section, 'readonly', 'yes')
+            conf.put(section, 'writelist', joined(g['who'] for g in grants if g['write']) or None)
+        else:
+            conf.put(section, 'readonly', 'no' if write else 'yes')
+            conf.put(section, 'writelist', None)
+    if recycle != (before['recycle'] if before else False):
+        vfs = [v for v in tokens(conf.get(section, 'vfsobjects')) if v != 'recycle']
+        conf.put(section, 'vfsobjects', ' '.join(vfs + ['recycle'] if recycle else vfs) or None)
+        for k, v in RECYCLE.items():
+            if not recycle or not any(e.key == k for e in conf.of(section)):
+                conf.put(section, k, v if recycle else None)
+
+    created = False
+    if root and not os.path.isdir(path):
+        created = make_folder(root, path, 0o770 if mode == 'selected' else 0o777 if write else 0o755)
+    if created:
+        acl(path, mode, write, grants, False)
+    commit(conf.text())
+    if permissions and not created and any(path == r or path.startswith(r.rstrip('/') + '/') for r in settings()['roots']) and os.path.realpath(path) == path:
+        acl(path, mode, write, grants, True)
+    if old:
+        close_share(old, before, describe(load()[0], name))
+    after = describe(load()[0], name)
+    changed = ['new'] if not before else [k for k in after if before[k] != after[k] and k not in ('missing', 'extra', 'other')]
+    return {'changed': changed, 'folderCreated': created}
+
+
+def close_share(name, before=None, after=None):
+    """Drop open connections when access got narrower, so the change applies at once."""
+    keys = ('name', 'enabled', 'mode', 'write', 'grants', 'hosts', 'path')
+    if after is None or any(before[k] != after[k] for k in keys):
+        run('smbcontrol', 'smbd', 'close-share', name, check=False)
+
+
+def do_share_toggle(req):
+    conf = edit(req)
+    name = conf.find(string(req, 'name', 80))
+    if not name:
+        raise Problem('smb_share_missing', 404)
+    on = flag(req, 'enabled')
+    conf.put(name, 'available', None if on else 'no')
+    commit(conf.text())
+    if not on:
+        close_share(name)
+    return {}
+
+
+def do_share_delete(req):
+    conf = edit(req)
+    name = conf.find(string(req, 'name', 80))
+    if not name:
+        raise Problem('smb_share_missing', 404)
+    run('smbcontrol', 'smbd', 'close-share', name, check=False)
+    conf.remove_section(name)
+    commit(conf.text())
+    return {}
+
+
+# ---------- users and groups ----------
+
+def private(g):
+    """A user's own group of the same name is noise in the lists."""
+    try:
+        return pwd.getpwnam(g.gr_name).pw_gid == g.gr_gid and not g.gr_mem
+    except KeyError:
+        return False
+
+
+def made_groups():
+    try:
+        with open(STORE + '/groups.json') as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return []
+
+
+def remember_groups(names):
+    os.makedirs(STORE, mode=0o700, exist_ok=True)
+    tmp = STORE + '/groups.json.new'
+    with open(tmp, 'w') as f:
+        json.dump(sorted(set(names)), f)
+    os.replace(tmp, STORE + '/groups.json')
+
+
+def member_of(user):
+    u = pwd.getpwnam(user)
+    return sorted(g.gr_name for g in grp.getgrall() if MIN_ID <= g.gr_gid <= MAX_ID and (user in g.gr_mem or g.gr_gid == u.pw_gid) and not private(g))
+
+
+def do_people(req):
+    conf, _ = load()
+    db = passdb()
+    online = {s['username'] for s in status().get('sessions', {}).values()}
+    users = []
+    for name, info in sorted(db.items()):
+        ok = human_user(name)
+        users.append({'name': name, **info, 'groups': member_of(name) if ok else [], 'online': name in online, 'locked': not ok})
+    made = made_groups()
+    groups = []
+    for g in sorted(grp.getgrall(), key=lambda g: g.gr_name):
+        if MIN_ID <= g.gr_gid <= MAX_ID and not private(g):
+            members = sorted(set(g.gr_mem) | {u.pw_name for u in pwd.getpwall() if u.pw_gid == g.gr_gid})
+            shares = [s for s in conf.shares() if '@' + g.gr_name in tokens(conf.get(s, 'validusers'))]
+            groups.append({'name': g.gr_name, 'members': members, 'shares': shares, 'own': g.gr_name in made})
+    spare = sorted(u.pw_name for u in pwd.getpwall() if MIN_ID <= u.pw_uid <= MAX_ID and u.pw_name not in db)
+    return {'users': users, 'groups': groups, 'spare': spare}
+
+
+def account_name(v, field='name'):
+    if not re.fullmatch(r'[a-z_][a-z0-9_-]{0,30}', v):
+        raise Problem('smb_user_name', 422, field)
+    return v
+
+
+def check_password(password):
+    if not isinstance(password, str) or len(password) < 10:
+        raise Problem('smb_password_short', 422, 'password')
+    if len(password) > 127 or re.search(r'[\x00-\x1f\x7f]', password):
+        raise Problem('password_invalid', 422, 'password')
+
+
+def set_password(name, password, add):
+    run('smbpasswd', '-s', *(['-a'] if add else []), name, data=f'{password}\n{password}\n')
+
+
+def do_user_save(req):
+    create, enabled = flag(req, 'create'), flag(req, 'enabled')
+    name = string(req, 'name', 32)
+    db = passdb()
+    wanted = req.get('groups')
+    if not isinstance(wanted, list) or not all(isinstance(g, str) for g in wanted):
+        raise Problem('bad_request', 400)
+    for g in wanted:
+        if not human_group(g):
+            raise Problem('smb_group_missing', 422, 'groups')
+    password = req.get('password', '')
+    if create or password != '':
+        check_password(password)
+    if create:
+        account_name(name)
+        if name in db:
+            raise Problem('smb_user_taken', 409, 'name')
+        fresh = False
+        try:
+            if not human_user(name):
+                pwd.getpwnam(name)
+                raise Problem('smb_user_system', 422, 'name')
+        except KeyError:
+            if any(g.gr_name == name for g in grp.getgrall()):
+                raise Problem('smb_user_taken', 409, 'name')
+            run('useradd', '-M', '-U', '-d', '/', '-s', '/sbin/nologin', '-c', 'Samba user (FTPAdmin)', name)
+            fresh = True
+        try:
+            set_password(name, password, True)
+        except RuntimeError:
+            if fresh:
+                run('userdel', name, check=False)
+            raise
+    else:
+        if name not in db:
+            raise Problem('smb_user_missing', 404)
+        if not human_user(name):
+            raise Problem('smb_user_system', 422)
+        if password:
+            set_password(name, password, False)
+    changed = ['password'] if password and not create else []
+    have = set(member_of(name))
+    primary = pwd.getpwnam(name).pw_gid
+    add, drop = set(wanted) - have, {g for g in have - set(wanted) if grp.getgrnam(g).gr_gid != primary}
+    for g in sorted(add):
+        run('gpasswd', '-a', name, g)
+    for g in sorted(drop):
+        run('gpasswd', '-d', name, g)
+    if (add or drop) and not create:
+        changed.append('groups')
+    if enabled != passdb()[name]['enabled']:
+        run('smbpasswd', '-e' if enabled else '-d', name)
+        changed.append('enabled')
+    if drop or not enabled or (password and not create):
+        disconnect_user(name)
+    return {'changed': changed}
+
+
+def existing(req):
+    name = string(req, 'name', 32)
+    if name not in passdb():
+        raise Problem('smb_user_missing', 404)
+    if not human_user(name):
+        raise Problem('smb_user_system', 422)
+    return name
+
+
+def do_user_toggle(req):
+    name, on = existing(req), flag(req, 'enabled')
+    run('smbpasswd', '-e' if on else '-d', name)
+    if not on:
+        disconnect_user(name)
+    return {}
+
+
+def do_user_delete(req):
+    # The system account stays: reusing its number later would hand its files to somebody else.
+    name = existing(req)
+    run('smbpasswd', '-x', name)
+    disconnect_user(name)
+    return {}
+
+
+def do_group_create(req):
+    name = account_name(string(req, 'name', 32))
+    if any(g.gr_name == name for g in grp.getgrall()) or any(u.pw_name == name for u in pwd.getpwall()):
+        raise Problem('smb_group_taken', 409, 'name')
+    run('groupadd', name)
+    remember_groups(made_groups() + [name])
+    return {}
+
+
+def do_group_delete(req):
+    name = string(req, 'name', 32)
+    g = human_group(name)
+    if not g:
+        raise Problem('smb_group_missing', 404)
+    conf, _ = load()
+    in_use = any(e.kind == 'param' and re.search(r'(^|[\s,;"@+&])' + re.escape(name) + r'($|[\s,;"])', e.value)
+                 for e in conf.entries if e.key in ('validusers', 'writelist', 'readlist', 'forcegroup', 'invalidusers', 'adminusers'))
+    if name not in made_groups() or in_use or any(u.pw_gid == g.gr_gid for u in pwd.getpwall()):
+        raise Problem('smb_group_used', 409)
+    run('groupdel', name)
+    remember_groups([m for m in made_groups() if m != name])
+    return {}
+
+
+# ---------- connections ----------
+
+def status():
+    r = run('smbstatus', '--json', check=False)
+    try:
+        return json.loads(r.stdout[r.stdout.index('{'):])
+    except ValueError:
+        return {}
+
+
+def disconnect(pids):
+    for pid in sorted(set(pids)):
+        run('smbcontrol', str(int(pid)), 'shutdown', check=False)
+
+
+def disconnect_user(name):
+    disconnect(s['server_id']['pid'] for s in status().get('sessions', {}).values() if s['username'] == name)
+
+
+def do_connections(req):
+    st = status()
+    tcons = list(st.get('tcons', {}).values())
+    sessions = []
+    for s in st.get('sessions', {}).values():
+        own = [t for t in tcons if t.get('session_id') == s['session_id'] and t['service'] != 'IPC$']
+        since = min((t['connected_at'] for t in own if t.get('connected_at')), default=None)
+        sessions.append({'pid': int(s['server_id']['pid']), 'user': s['username'], 'host': s['remote_machine'],
+                         'dialect': s.get('session_dialect', ''), 'encrypted': s.get('encryption', {}).get('degree') not in (None, 'none'),
+                         'shares': sorted({t['service'] for t in own}), 'since': since})
+    conf, _ = load()
+    by_path = {conf.get(s, 'path'): s for s in conf.shares()}
+    files, names = [], {}
+    for f in st.get('open_files', {}).values():
+        if f.get('filename') in ('.', '', None):
+            continue
+        for o in f.get('opens', {}).values():
+            uid = o.get('uid')
+            if uid not in names:
+                try:
+                    names[uid] = pwd.getpwuid(int(uid)).pw_name
+                except (KeyError, TypeError, ValueError):
+                    names[uid] = str(uid)
+            access = o.get('access_mask', {})
+            files.append({'share': by_path.get(f.get('service_path'), f.get('service_path', '')), 'file': f['filename'], 'user': names[uid],
+                          'write': bool(access.get('WRITE_DATA') or access.get('APPEND_DATA')), 'since': o.get('opened_at')})
+    return {'sessions': sorted(sessions, key=lambda s: (s['user'], s['host'])), 'files': files[:300]}
+
+
+def do_disconnect(req):
+    pid = req.get('pid')
+    live = {int(s['server_id']['pid']): s['username'] for s in status().get('sessions', {}).values()}
+    if not isinstance(pid, int) or pid not in live:
+        raise Problem('smb_gone', 404)
+    disconnect([pid])
+    return {'user': live[pid]}
+
+
+# ---------- server ----------
+
+CHOICES = {
+    'minProtocol': ('serverminprotocol', {'nt1': 'NT1', 'smb2': 'SMB2_02', 'smb2_02': 'SMB2_02', 'smb2_10': 'SMB2_10', 'smb3': 'SMB3_00', 'smb3_00': 'SMB3_00', 'smb3_02': 'SMB3_02', 'smb3_11': 'SMB3_11'}, 'SMB2_02'),
+    'ntlm': ('ntlmauth', {'no': 'ntlmv2-only', 'ntlmv2-only': 'ntlmv2-only', 'yes': 'ntlmv1-permitted', 'ntlmv1-permitted': 'ntlmv1-permitted', 'mschapv2-and-ntlmv2-only': 'mschapv2-and-ntlmv2-only', 'disabled': 'disabled'}, 'ntlmv2-only'),
+    'guest': ('maptoguest', {'never': 'never', 'baduser': 'bad user'}, 'never'),
+    'encrypt': ('serversmbencrypt', {'default': 'default', 'auto': 'default', 'off': 'off', 'disabled': 'off', 'no': 'off', 'if_required': 'default', 'desired': 'desired', 'required': 'required', 'mandatory': 'required', 'yes': 'required'}, 'default'),
+    'signing': ('serversigning', {'default': 'default', 'auto': 'auto', 'mandatory': 'mandatory', 'required': 'mandatory', 'yes': 'auto', 'disabled': 'disabled', 'no': 'disabled'}, 'default'),
+}
+TEXTS = {'workgroup': 'workgroup', 'netbios': 'netbiosname', 'description': 'serverstring', 'hosts': 'hostsallow', 'deadtime': 'deadtime', 'logLevel': 'loglevel'}
+TEXT_DEFAULTS = {'workgroup': 'WORKGROUP', 'description': 'Samba %v', 'deadtime': '10080', 'logLevel': '0'}
+RESTART = ('workgroup', 'netbios', 'description')
+
+
+def read_settings(conf):
+    out = {}
+    for k, (key, table, default) in CHOICES.items():
+        v = re.sub(r'\s+', '', conf.get('global', key, default)).lower()
+        out[k] = table.get(v, conf.get('global', key, default))
+    for k, key in TEXTS.items():
+        out[k] = conf.get('global', key, TEXT_DEFAULTS.get(k, ''))
+    return out
+
+
+def do_server(req):
+    conf, rev = load()
+    backups = []
+    for p in sorted(glob.glob(STORE + '/backups/*.conf'), key=os.path.getmtime, reverse=True):
+        backups.append({'id': os.path.basename(p)[:-5], 'at': int(os.path.getmtime(p)), 'size': os.path.getsize(p)})
+    units = {u: run('systemctl', 'is-active', u, check=False).stdout.strip() == 'active' for u in UNITS}
+    return {'rev': rev, 'settings': read_settings(conf), 'units': units, 'backups': backups, 'config': conf.text().encode('utf-8', 'replace').decode(),
+            'version': run('smbd', '-V').stdout.strip().removeprefix('Version '), 'hostname': os.uname().nodename.split('.')[0].upper()}
+
+
+def do_settings_save(req):
+    conf = edit(req)
+    before = read_settings(conf)
+    new = {}
+    for k, (key, table, default) in CHOICES.items():
+        v = req.get(k)
+        if v != before[k] and v not in table.values():
+            raise Problem('bad_request', 400)
+        new[k] = v
+    new['workgroup'] = string(req, 'workgroup', 15)
+    new['netbios'] = string(req, 'netbios', 15)
+    for k in ('workgroup', 'netbios'):
+        if new[k] != before[k] and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,14}', new[k]) and not (k == 'netbios' and not new[k]):
+            raise Problem('smb_netbios', 422, k)
+    new['description'] = string(req, 'description', 80)
+    raw = string(req, 'hosts', 500)
+    new['hosts'] = raw if raw == before['hosts'] else hosts(raw, 'hosts')
+    new['deadtime'] = string(req, 'deadtime', 6)
+    if new['deadtime'] != before['deadtime'] and not re.fullmatch(r'\d{1,5}', new['deadtime']):
+        raise Problem('number_invalid', 422, 'deadtime')
+    new['logLevel'] = string(req, 'logLevel', 200)
+    if new['logLevel'] != before['logLevel'] and new['logLevel'] not in ('0', '1', '2', '3'):
+        raise Problem('bad_request', 400)
+    changed = [k for k in new if new[k] != before[k]]
+    if new['guest'] == 'never' and 'guest' in changed and any(describe(conf, s)['mode'] == 'guest' for s in conf.shares()):
+        raise Problem('smb_guest_used', 409, 'guest')
+    for k in changed:
+        key = CHOICES[k][0] if k in CHOICES else TEXTS[k]
+        conf.put('global', key, new[k] or None)
+    if changed:
+        commit(conf.text())
+    return {'changed': changed, 'restart': any(k in RESTART for k in changed)}
+
+
+def do_service(req):
+    what = req.get('do')
+    if what not in ('start', 'stop', 'restart'):
+        raise Problem('bad_request', 400)
+    r = [run('systemctl', what, u, check=False).returncode for u in UNITS]
+    if r[0] != 0:
+        raise Problem('smb_service', 500)
+    return {}
+
+
+def backup_text(req):
+    name = req.get('id')
+    if not isinstance(name, str) or not re.fullmatch(r'original|\d{8}-\d{6}-\d{1,3}', name):
+        raise Problem('bad_request', 400)
+    try:
+        with open(f'{STORE}/backups/{name}.conf', encoding='utf-8', errors='surrogateescape') as f:
+            return f.read()
+    except FileNotFoundError:
+        raise Problem('smb_backup_missing', 404)
+
+
+def do_backup_diff(req):
+    old, now = backup_text(req), load()[0].text()
+    diff = difflib.unified_diff(now.splitlines(), old.splitlines(), lineterm='', n=2)
+    return {'diff': '\n'.join(list(diff)[2:]).encode('utf-8', 'replace').decode()}
+
+
+def do_backup_restore(req):
+    edit(req)
+    commit(backup_text(req))
+    run('smbcontrol', 'smbd', 'close-share', '*', check=False)
+    return {}
+
+
+def do_log(req):
+    r = run('tail', '-n', '200', LOG, check=False)
+    return {'log': r.stdout}
+
+
+ACTIONS = {
+    'shares': (do_shares, False), 'share_save': (do_share_save, True), 'share_toggle': (do_share_toggle, True), 'share_delete': (do_share_delete, True),
+    'people': (do_people, False), 'user_save': (do_user_save, True), 'user_toggle': (do_user_toggle, True), 'user_delete': (do_user_delete, True),
+    'group_create': (do_group_create, True), 'group_delete': (do_group_delete, True),
+    'connections': (do_connections, False), 'disconnect': (do_disconnect, True),
+    'server': (do_server, False), 'settings_save': (do_settings_save, True), 'service': (do_service, True),
+    'backup_diff': (do_backup_diff, False), 'backup_restore': (do_backup_restore, True), 'log': (do_log, False),
+}
+
+
+def main():
+    os.umask(0o077)
+    syslog.openlog('ftpadmin-samba', 0, syslog.LOG_AUTHPRIV)
+    try:
+        req = json.loads(sys.stdin.read(65536))
+        if not isinstance(req, dict) or req.get('action') not in ACTIONS:
+            raise Problem('bad_request', 400)
+        handler, writes = ACTIONS[req['action']]
+        with open(LOCK, 'w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX if writes else fcntl.LOCK_SH)
+            out = handler(req)
+        if writes:
+            target = req.get('name', req.get('id', req.get('do', '')))
+            syslog.syslog(f"{req['action']} {target!r} by {str(req.get('by', ''))[:32]!r}")
+        out['ok'] = True
+    except Problem as p:
+        out = {'error': p.key, 'status': p.status, 'field': p.field}
+    except json.JSONDecodeError:
+        out = {'error': 'bad_request', 'status': 400}
+    except Exception as e:  # details go to the system log, not to the browser
+        syslog.syslog(syslog.LOG_ERR, f'{type(e).__name__}: {e}'.replace('\n', ' ')[:900])
+        out = {'error': 'smb_failed', 'status': 500}
+    print(json.dumps(out, ensure_ascii=True))
+
+
+main()
