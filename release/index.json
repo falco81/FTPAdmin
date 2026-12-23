@@ -1,6 +1,16 @@
 {
   "versions": [
     {
+      "version": "1.3.1",
+      "date": "2026-12-23",
+      "notes": [
+        "install.sh without a parameter does only the first installation. An installed version is upgraded with install.sh --upgrade, and install.sh --help explains the options.",
+        "An upgrade by hand asks for the MariaDB root password only when it comes from a version before 1.3.0, and does not interrupt FTP transfers."
+      ],
+      "size": 185911,
+      "sha256": "6db5b7a37c5747bef0b5d4a5b389b92044792dcf28e681bb4551d4fd69311b9e"
+    },
+    {
       "version": "1.3.0",
       "date": "2026-12-23",
       "notes": [

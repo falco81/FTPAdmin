@@ -1,19 +1,48 @@
 #!/bin/bash
-# Installs or updates ftpadmin on Enterprise Linux 9. Safe to run again: accounts, admins and settings stay.
-# The web interface is published at https://HOST/admin/
-# With --update it asks nothing and interrupts no transfers; the live update in the interface uses it.
-# Optional environment: FTP_BASE, FTP_UID, FTP_GID, FTPADMIN_HOST, SMB_ROOTS
+# Installs or upgrades ftpadmin on Enterprise Linux 9, see --help.
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 die(){ echo "ERROR: $*" >&2; exit 1; }
 CONF=/etc/ftpadmin/config.php
 PURE=/etc/pure-ftpd/pureftpd-mysql.conf
 HTTPD=/etc/httpd/conf.d/ftpadmin.conf
-DB_UPDATE=/etc/ftpadmin/update.cnf # database sign-in used only by --update, readable by root
-UPDATE=''
-case "${1:-}" in '') ;; --update) UPDATE=1 ;; *) die "unknown option $1" ;; esac
+DB_UPDATE=/etc/ftpadmin/update.cnf # database sign-in used only by --upgrade, readable by root
+usage(){ cat <<'TXT'
+Usage: bash install.sh             first installation
+       bash install.sh --upgrade   upgrade an installed ftpadmin to the version in this folder
+       bash install.sh --help      show this help
+
+The web interface is published at https://HOST/admin/
+
+The first installation asks for the MariaDB root password and for the first web admin.
+An upgrade keeps accounts, admins and settings and does not interrupt FTP transfers.
+It asks for the MariaDB root password only when upgrading from a version before 1.3.0.
+Signatures of packages are not checked here, only by the online update in the interface.
+
+Settings come from environment variables. An upgrade keeps the previous value of any left out:
+  FTP_BASE       folder that all FTP accounts must stay inside (/data/ftp)
+  FTP_UID        system user ID given to new accounts (2001)
+  FTP_GID        system group ID given to new accounts (2001)
+  FTPADMIN_HOST  host name used for the HTTPS redirect (hostname -f)
+  SMB_ROOTS      places where folders can be shared, separated by colons
+                 (/data, /srv and folders shared already)
+  MYSQL_PWD      MariaDB root password, asked for when not set
+
+Example: SMB_ROOTS=/srv:/home/shared bash install.sh --upgrade
+TXT
+}
+UPGRADE=''
+[ $# -le 1 ] || { usage >&2; exit 2; }
+case "${1:-}" in
+  '') ;;
+  --upgrade|--update) UPGRADE=1 ;; # --update is what the online update of version 1.3.0 calls
+  --help|-h) usage; exit 0 ;;
+  *) echo "ERROR: unknown option $1" >&2; usage >&2; exit 2 ;;
+esac
 
 [ "$(id -u)" = 0 ] || die "run this as root"
+if [ -n "$UPGRADE" ]; then [ -f $CONF ] || die "ftpadmin is not installed yet, run install.sh without --upgrade"
+else [ ! -f $CONF ] || die "ftpadmin is already installed, use: bash install.sh --upgrade"; fi
 grep -q 'release 9' /etc/redhat-release || die "Enterprise Linux 9 is required"
 command -v php >/dev/null || die "PHP is not installed"
 php -r 'exit(PHP_VERSION_ID >= 80200 ? 0 : 1);' || die "PHP 8.2 or newer is required"
@@ -46,17 +75,19 @@ if [ -x /usr/sbin/smbd ] && [ -f $SMB ]; then
   done
   SMB_CMD="['/usr/bin/sudo', '-n', '/opt/ftpadmin/libexec/samba-helper']"
 else
-  echo "Samba was not found, its pages stay hidden. Install it and run this script again to add them."
+  echo "Samba was not found, its pages stay hidden. Install it and run install.sh --upgrade to add them."
 fi
 echo "Host $HOST, FTP folder $BASE, uid $FUID, gid $FGID"
 
-if [ -n "$UPDATE" ]; then
-  [ -f $CONF ] && [ -f $DB_UPDATE ] || die "ftpadmin 1.3 or newer is not installed yet, run install.sh without --update"
-  sql(){ mariadb --defaults-file=$DB_UPDATE -N -B "$@"; }
+# An upgrade signs in with the account made by the previous installation, everything else needs root.
+OWN_LOGIN=''
+sql(){ mariadb --defaults-file=$DB_UPDATE -N -B "$@"; }
+if [ -n "$UPGRADE" ] && [ -f $DB_UPDATE ] && (unset MYSQL_PWD; sql -e 'SELECT 1') >/dev/null 2>&1; then
+  OWN_LOGIN=1; unset MYSQL_PWD
 else
-if [ -z "${MYSQL_PWD+x}" ]; then read -rsp "MariaDB root password: " MYSQL_PWD; echo; fi
-export MYSQL_PWD
-sql(){ mariadb -uroot -N -B "$@"; }
+  if [ -z "${MYSQL_PWD+x}" ]; then read -rsp "MariaDB root password: " MYSQL_PWD || die "the MariaDB root password is needed"; echo; fi
+  export MYSQL_PWD
+  sql(){ mariadb -uroot -N -B "$@"; }
 fi
 sql -e 'SELECT 1' >/dev/null || die "MariaDB sign-in failed"
 SOCK="$(sql -e 'SELECT @@socket')"
@@ -75,7 +106,7 @@ install -d -o ftpadmin -g ftpadmin -m 750 /var/log/ftpadmin
 
 echo "[2/6] Database"
 sql < deploy/schema.sql
-if [ -n "$UPDATE" ]; then
+if [ -n "$OWN_LOGIN" ]; then
   DBPW="$(prev db_password)"
   [ -n "$DBPW" ] || die "the database password is missing in $CONF"
 else
@@ -172,7 +203,7 @@ chmod 644 /etc/php-fpm.d/ftpadmin.conf $HTTPD
 install -m 644 deploy/ftpadmin-logrotate /etc/logrotate.d/ftpadmin
 php-fpm -t; apachectl -t
 systemctl enable php-fpm >/dev/null 2>&1 || true
-if [ -n "$UPDATE" ]; then
+if [ -n "$UPGRADE" ]; then
   systemctl reload-or-restart php-fpm httpd
   [ "$PURE_BEFORE" = "$(sha256sum < $PURE)" ] || systemctl restart pure-ftpd
 else
@@ -181,7 +212,8 @@ fi
 
 echo "[5/6] Web admin"
 if [ "$(sql -e 'SELECT COUNT(*) FROM ftpadmin.admins')" = 0 ]; then
-  read -rp "Web admin name [admin]: " A; /opt/ftpadmin/bin/ftpadmin add "${A:-admin}"
+  if [ -n "$UPGRADE" ]; then echo "  There is no web admin yet, add one: ftpadmin add NAME"
+  else read -rp "Web admin name [admin]: " A; /opt/ftpadmin/bin/ftpadmin add "${A:-admin}"; fi
 fi
 
 echo "[6/6] Check"

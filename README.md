@@ -97,6 +97,8 @@ Defaults can be changed with environment variables:
 FTP_BASE=/srv/ftp SMB_ROOTS=/srv:/home/shared bash install.sh
 ```
 
+To change them later, run `install.sh --upgrade` with the new values; those left out stay as they are. `bash install.sh --help` lists all options.
+
 The interface always uses the address `/admin/`. The address `/ftpadmin/` from older versions redirects there.
 
 ### What the installer changes
@@ -120,10 +122,10 @@ Versions before 1.3.0 have to be updated once by hand, which also works at any l
 
 ```bash
 git pull
-bash install.sh
+bash install.sh --upgrade
 ```
 
-Accounts, admins and settings stay, including the host name and the addresses in `Require ip`. If `/etc/httpd/conf.d/ftpadmin.conf` was changed in another way, it is kept and the new one is saved next to it as `ftpadmin.conf.new`. The database passwords are replaced when you run the installer by hand.
+Accounts, admins and settings stay, including the host name and the addresses in `Require ip`. If `/etc/httpd/conf.d/ftpadmin.conf` was changed in another way, it is kept and the new one is saved next to it as `ftpadmin.conf.new`. The MariaDB root password is needed only when upgrading from a version before 1.3.0.
 
 ### Where updates come from
 
@@ -134,8 +136,8 @@ The default is the folder `release/` of this repository. Another address can be 
 `install.sh` never checks signatures. Only the online update in the interface does. A first installation, an update from a downloaded package and an update from a clone therefore always work from the command line, whatever key the package was signed with:
 
 ```bash
-tar xzf ftpadmin-1.3.0.tar.gz
-bash ftpadmin-1.3.0/install.sh
+tar xzf ftpadmin-1.3.1.tar.gz
+bash ftpadmin-1.3.1/install.sh --upgrade
 ```
 
 ### Checking a package by hand
@@ -143,7 +145,7 @@ bash ftpadmin-1.3.0/install.sh
 This step is optional:
 
 ```bash
-openssl dgst -sha512 -verify libexec/release.pub -signature release/ftpadmin-1.3.0.tar.gz.sig release/ftpadmin-1.3.0.tar.gz
+openssl dgst -sha512 -verify libexec/release.pub -signature release/ftpadmin-1.3.1.tar.gz.sig release/ftpadmin-1.3.1.tar.gz
 ```
 
 ## Notes on Samba
@@ -193,7 +195,7 @@ Found a vulnerability? Please [report it privately](https://github.com/falco81/F
 | Activity is not available | `sudo -l -U ftpadmin` and `/etc/sudoers.d/ftpadmin` |
 | A Samba operation failed | `journalctl -t ftpadmin-samba` |
 | An update failed | Show details on the page, `/var/lib/ftpadmin-update/update.log`, `journalctl -t ftpadmin-update` |
-| Samba pages are missing | Install Samba and run `install.sh` again |
+| Samba pages are missing | Install Samba and run `bash install.sh --upgrade` |
 | An account cannot sign in | Allowed address, the switch in the list, or a password in the old format |
 
 ## Uninstalling

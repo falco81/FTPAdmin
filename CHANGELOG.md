@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.3.1 (2026-12-23)
+
+- `install.sh` without a parameter does only the first installation. An installed version is upgraded with `install.sh --upgrade`, and `install.sh --help` explains the options.
+- An upgrade by hand asks for the MariaDB root password only when it comes from a version before 1.3.0, and does not interrupt FTP transfers.
+
 ## 1.3.0 (2026-12-23)
 
 - Live updates: Settings, Updates checks for new versions, shows what changed and installs the chosen one. Every package must be signed, and a failed update puts the previous version back.

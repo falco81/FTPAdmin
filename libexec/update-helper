@@ -291,7 +291,7 @@ def apply(version):
                 if os.path.lexists(path):
                     copy(path, f'{BACKUP}/{i}')
             saved = True
-            r = subprocess.run(['/bin/bash', STAGE + '/install.sh', '--update'], stdin=subprocess.DEVNULL, stdout=log,
+            r = subprocess.run(['/bin/bash', STAGE + '/install.sh', '--upgrade'], stdin=subprocess.DEVNULL, stdout=log,
                                stderr=subprocess.STDOUT, env=ENV, timeout=900, cwd='/', umask=0o022)
             if r.returncode != 0:
                 raise RuntimeError(f'the installer ended with {r.returncode}')
