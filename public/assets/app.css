@@ -256,3 +256,16 @@ fieldset legend{margin-bottom:12px}
 fieldset:has(.hint:nth-child(2)) legend{margin-bottom:2px}
 section>.lead{margin-bottom:14px}
 @container (max-width:520px){.bay dl.three,.bay dl.two{grid-template-columns:1fr}}
+
+/* updates */
+.service .warn{color:var(--stop)}
+.releases{display:grid;gap:8px}
+.releases>li{padding:18px 22px;background:var(--bay);border-radius:6px}
+.releases h3{font-size:1.3rem}
+.releases small{font:.92rem var(--text);letter-spacing:0;color:var(--soft)}
+.notes{list-style:disc;padding-left:1.2em;margin-top:8px;max-width:75ch}
+.releases .row{align-items:center}
+.releases .row p{flex-basis:100%}
+
+.releases-title{font-size:1.35rem;margin-bottom:12px}
+.source{max-width:760px}

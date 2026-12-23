@@ -6,3 +6,8 @@ config.php
 *.zip
 .DS_Store
 Thumbs.db
+__pycache__/
+# The release signing key must never get here
+*.pem
+*.key
+*private*

@@ -1,3 +1,5 @@
 * text=auto eol=lf
 *.woff2 binary
 *.png binary
+# Signed files must stay byte for byte the same
+release/** -text

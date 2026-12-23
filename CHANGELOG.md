@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.0 (2026-12-23)
+
+- Live updates: Settings, Updates checks for new versions, shows what changed and installs the chosen one. Every package must be signed, and a failed update puts the previous version back.
+- The address updates come from can be changed in the interface.
+- The installer keeps the host name and the addresses in `Require ip` when it runs again.
+- The installer creates one more database user, `ftpadmin_update`, so that updates need no root password.
+
 ## 1.2.0 (2026-12-23)
 
 - Samba management: shared folders, users and groups, connections and open files, server settings, service control and log.

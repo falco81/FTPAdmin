@@ -353,6 +353,19 @@ function run_fixed(array $cmd, string $input = ''): ?string
     return proc_close($p) === 0 ? (string) $out : null;
 }
 
+/** One JSON request to a root helper and its JSON answer. */
+function run_helper(array $cmd, array $request, string $failure): array
+{
+    $out = json_decode(run_fixed($cmd, json_encode($request, JSON_THROW_ON_ERROR)) ?? '', true);
+    if (!is_array($out)) {
+        throw new ApiError($failure, 500);
+    }
+    if (isset($out['error'])) {
+        throw new ApiError((string) $out['error'], (int) ($out['status'] ?? 500), $out['field'] ?? null);
+    }
+    return $out;
+}
+
 function sessions(): ?array
 {
     // pid|account|seconds|state|file|client|server|port|done KB|total KB|percent|KB/s

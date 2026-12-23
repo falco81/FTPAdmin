@@ -1,0 +1,354 @@
+#!/usr/bin/python3 -I
+"""Root helper of FTPAdmin for live updates.
+
+Runs through sudo without arguments, reads one JSON request from standard input and prints
+one JSON answer. The web application is not trusted: it can only ask for a check, for the
+state, for a listed version newer than the installed one, or for another address of the
+release folder. Wherever it comes from, everything downloaded must be signed with the key whose public half is in release.pub, and nothing is read, unpacked or
+run before its signature is verified:
+  index.json      list of releases, index.json.sig
+  *.tar.gz        package, *.tar.gz.sig and the SHA-256 from the index
+  MANIFEST        inside the package: SHA-256 of every file, MANIFEST.sig
+
+The installation itself runs as a separate systemd unit, because it reloads PHP-FPM.
+When it fails, the previous version and configuration are put back.
+"""
+import fcntl, hashlib, io, json, os, re, shutil, subprocess, sys, syslog, tarfile, tempfile, time, urllib.request
+
+DEFAULT_URL = 'https://raw.githubusercontent.com/falco81/FTPAdmin/main/release/'
+SETTINGS = '/etc/ftpadmin/update.json'  # holds the address only when it is not the default one
+APP = '/opt/ftpadmin'
+KEY = APP + '/libexec/release.pub'
+STORE = '/var/lib/ftpadmin-update'
+STAGE, BACKUP, STATUS, LOG = STORE + '/stage', STORE + '/backup', STORE + '/status.json', STORE + '/update.log'
+LOCK = '/run/ftpadmin-update.lock'
+UNIT = 'ftpadmin-update.service'
+HTTPD = '/etc/httpd/conf.d/ftpadmin.conf'
+# Everything the installer may change, restored when an update fails.
+SAVED = [APP, '/etc/ftpadmin', '/etc/sudoers.d/ftpadmin', '/etc/php-fpm.d/ftpadmin.conf', HTTPD,
+         '/etc/logrotate.d/ftpadmin', '/etc/pure-ftpd/pureftpd-mysql.conf', '/usr/local/sbin/ftpadmin']
+MAX_INDEX, MAX_PACKAGE, MAX_UNPACKED = 1_000_000, 30_000_000, 100_000_000
+VERSION = re.compile(r'(0|[1-9]\d{0,4})\.(0|[1-9]\d{0,4})\.(0|[1-9]\d{0,4})')
+ENV = {'PATH': '/usr/local/sbin:/usr/sbin:/usr/bin', 'LC_ALL': 'C.UTF-8'}
+
+
+class Problem(Exception):
+    def __init__(self, key, status=422, field=None):
+        super().__init__(key)
+        self.key, self.status, self.field = key, status, field
+
+
+def run(*cmd):
+    return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', env=ENV, timeout=60, cwd='/')
+
+
+def number(version):
+    return tuple(int(x) for x in version.split('.'))
+
+
+def installed():
+    with open(APP + '/VERSION', encoding='ascii') as f:
+        version = f.read().strip()
+    if not VERSION.fullmatch(version):
+        raise RuntimeError('invalid VERSION file')
+    return version
+
+
+# ---------- download and signatures ----------
+
+class HttpsOnly(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.startswith('https://'):
+            raise OSError('redirect away from HTTPS')
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def download(url, limit, accept='*/*'):
+    try:
+        req = urllib.request.Request(url, headers={'User-Agent': 'FTPAdmin-updater', 'Accept': accept})
+        with urllib.request.build_opener(HttpsOnly).open(req, timeout=15) as r:
+            data = r.read(limit + 1)
+    except (OSError, ValueError) as e:  # URLError, timeouts and TLS failures are OSError
+        syslog.syslog(syslog.LOG_ERR, f'download of {url} failed: {e}'[:900])
+        raise Problem('upd_network', 502)
+    if len(data) > limit:
+        raise Problem('upd_package', 502)
+    return data
+
+
+def verify(data, signature, what):
+    with tempfile.TemporaryDirectory(dir=STORE) as d:
+        for name, content in (('data', data), ('sig', signature)):
+            with open(f'{d}/{name}', 'wb') as f:
+                f.write(content)
+        r = run('openssl', 'dgst', '-sha512', '-verify', KEY, '-signature', d + '/sig', d + '/data')
+    if r.returncode != 0 or r.stdout.strip() != 'Verified OK':
+        syslog.syslog(syslog.LOG_ERR, f'signature of {what} is not valid')
+        raise Problem('upd_signature', 502)
+
+
+def signed(base, name, limit):
+    data = download(base + name, limit)
+    verify(data, download(base + name + '.sig', 4096), name)
+    return data
+
+
+def source():
+    try:
+        with open(SETTINGS, encoding='utf-8') as f:
+            return json.load(f)['url']
+    except FileNotFoundError:
+        return DEFAULT_URL
+
+
+def releases():
+    """Address of the release folder and the signed list. On GitHub the folder is read at one
+    exact commit, so files cached there at different times never mix."""
+    base = source()
+    m = re.fullmatch(r'https://raw\.githubusercontent\.com/([^/]+/[^/]+)/(?:refs/heads/)?([^/]+)/(.*)', base)
+    if m:
+        try:
+            sha = download(f'https://api.github.com/repos/{m[1]}/commits/{m[2]}', 200, 'application/vnd.github.sha').decode('ascii', 'replace').strip()
+            if re.fullmatch(r'[0-9a-f]{40}', sha):
+                base = f'https://raw.githubusercontent.com/{m[1]}/{sha}/{m[3]}'
+        except Problem:
+            pass  # the API limits requests per address, the branch works too
+    index = json.loads(signed(base, 'index.json', MAX_INDEX))
+    return base, [v for v in index['versions'] if VERSION.fullmatch(v['version'])]
+
+
+def newer(versions):
+    now = number(installed())
+    return sorted((v for v in versions if number(v['version']) > now), key=lambda v: number(v['version']), reverse=True)
+
+
+def unpack(data, version):
+    """Check every file against the signed MANIFEST, then write it to STAGE."""
+    files, top, total = {}, f'ftpadmin-{version}/', 0
+    with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as tar:
+        for m in tar:
+            if m.isdir():
+                continue
+            name = m.name[len(top):]
+            total += m.size
+            if not m.isreg() or not m.name.startswith(top) or not re.fullmatch(r'[A-Za-z0-9._/-]+', name) \
+                    or any(p in ('', '.', '..') for p in name.split('/')) or name in files or total > MAX_UNPACKED:
+                raise Problem('upd_package', 502)
+            files[name] = (tar.extractfile(m).read(), bool(m.mode & 0o100))
+    manifest, signature = (files.pop(n, (b'',))[0] for n in ('MANIFEST', 'MANIFEST.sig'))
+    verify(manifest, signature, 'MANIFEST')
+    listed = {}
+    for line in manifest.decode('ascii').splitlines():
+        digest, _, name = line.partition('  ')
+        listed[name] = digest
+    if listed != {n: hashlib.sha256(c).hexdigest() for n, (c, _) in files.items()}:
+        syslog.syslog(syslog.LOG_ERR, 'package content does not match its MANIFEST')
+        raise Problem('upd_signature', 502)
+    if files.get('VERSION', (b'',))[0].decode('ascii').strip() != version or 'install.sh' not in files:
+        raise Problem('upd_package', 502)
+    shutil.rmtree(STAGE, ignore_errors=True)
+    for name, (content, executable) in files.items():
+        path = f'{STAGE}/{name}'
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'wb') as f:
+            f.write(content)
+        os.chmod(path, 0o700 if executable else 0o600)
+
+
+# ---------- state ----------
+
+def write_status(**status):
+    with open(STATUS + '.new', 'w', encoding='utf-8') as f:
+        json.dump({'at': int(time.time()), **status}, f)
+    os.replace(STATUS + '.new', STATUS)
+
+
+def read_status():
+    try:
+        with open(STATUS, encoding='utf-8') as f:
+            s = json.load(f)
+    except (FileNotFoundError, ValueError):
+        return {'state': 'idle'}
+    if s['state'] == 'running' and run('systemctl', 'is-active', UNIT).returncode != 0:
+        with open(STATUS, encoding='utf-8') as f:  # it may have finished a moment ago
+            s = json.load(f)
+        if s['state'] == 'running':
+            s['state'] = 'interrupted'
+    return s
+
+
+def do_status(req):
+    s = read_status()
+    if s['state'] in ('failed', 'interrupted'):
+        try:
+            with open(LOG, encoding='utf-8', errors='replace') as f:
+                s['log'] = f.read()[-6000:]
+        except FileNotFoundError:
+            pass
+    return {'version': installed(), 'last': s, 'url': source(), 'defaultUrl': DEFAULT_URL}
+
+
+def do_source(req):
+    url = req.get('url')
+    if not isinstance(url, str):
+        raise Problem('bad_request', 400)
+    url = url.strip() or DEFAULT_URL
+    url = url if url.endswith('/') else url + '/'
+    if len(url) > 300 or not re.fullmatch(r'https://[A-Za-z0-9.-]+(:\d{1,5})?/[A-Za-z0-9._~%/+-]*', url):
+        raise Problem('upd_url', 422, 'url')
+    if read_status()['state'] == 'running':
+        raise Problem('upd_busy', 409)  # a rollback would undo the change
+    changed = url != source()
+    if url == DEFAULT_URL:
+        if os.path.exists(SETTINGS):
+            os.unlink(SETTINGS)
+    elif changed:
+        with open(SETTINGS + '.new', 'w', encoding='utf-8') as f:
+            json.dump({'url': url}, f)
+        os.replace(SETTINGS + '.new', SETTINGS)
+    return {'url': url, 'changed': changed}
+
+
+def do_check(req):
+    fields = ('version', 'date', 'notes', 'size')
+    return {'version': installed(), 'versions': [{k: v[k] for k in fields} for v in newer(releases()[1])]}
+
+
+def do_install(req):
+    version = req.get('version')
+    if not isinstance(version, str) or not VERSION.fullmatch(version):
+        raise Problem('bad_request', 400)
+    if read_status()['state'] == 'running':
+        raise Problem('upd_busy', 409)
+    base, versions = releases()
+    entry = next((v for v in newer(versions) if v['version'] == version), None)
+    if entry is None:
+        raise Problem('upd_version', 409)
+    name = f'ftpadmin-{version}.tar.gz'
+    data = signed(base, name, MAX_PACKAGE)
+    if hashlib.sha256(data).hexdigest() != entry['sha256']:
+        raise Problem('upd_signature', 502)
+    unpack(data, version)
+    old = installed()
+    write_status(state='running', **{'from': old, 'to': version})
+    r = run('systemd-run', '--unit=' + UNIT, '--collect', '--quiet', '--description=FTPAdmin update',
+            '/usr/bin/python3', '-I', APP + '/libexec/update-helper', 'apply', version)
+    if r.returncode != 0:
+        write_status(state='failed', **{'from': old, 'to': version})
+        raise RuntimeError('systemd-run: ' + r.stderr.strip()[:300])
+    return {'from': old, 'to': version}
+
+
+# ---------- the update itself, started by systemd ----------
+
+def probe():
+    """HTTP status of the API, or None when the address is not known."""
+    try:
+        with open(HTTPD, encoding='utf-8') as f:
+            host = re.search(r'https://([A-Za-z0-9.-]+)/admin', f.read()).group(1)
+    except (OSError, AttributeError):
+        return None
+    return run('curl', '-sk', '-m', '10', '-o', '/dev/null', '-w', '%{http_code}', '-H', 'Content-Type: application/json',
+               '-d', '{"action":"session"}', f'https://{host}/admin/api.php').stdout
+
+
+def copy(source, target):
+    r = run('cp', '-a', '--', source, target)
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.strip()[:300])
+
+
+def remove(path):
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path)
+    elif os.path.lexists(path):
+        os.unlink(path)
+
+
+def restore(log):
+    print('Putting the previous version back', file=log, flush=True)
+    for i, path in enumerate(SAVED):
+        saved = f'{BACKUP}/{i}'
+        if os.path.lexists(saved):  # copied next to the target first, so the gap stays short
+            remove(path + '.restore')
+            copy(saved, path + '.restore')
+            remove(path)
+            os.rename(path + '.restore', path)
+        else:
+            remove(path)
+    run('systemctl', 'reload-or-restart', 'php-fpm', 'httpd')
+
+
+def apply(version):
+    old = installed()
+    with open(LOG, 'w', encoding='utf-8') as log:
+        saved = False
+        try:
+            before = probe()
+            shutil.rmtree(BACKUP, ignore_errors=True)
+            os.mkdir(BACKUP)
+            for i, path in enumerate(SAVED):
+                if os.path.lexists(path):
+                    copy(path, f'{BACKUP}/{i}')
+            saved = True
+            r = subprocess.run(['/bin/bash', STAGE + '/install.sh', '--update'], stdin=subprocess.DEVNULL, stdout=log,
+                               stderr=subprocess.STDOUT, env=ENV, timeout=900, cwd='/', umask=0o022)
+            if r.returncode != 0:
+                raise RuntimeError(f'the installer ended with {r.returncode}')
+            if installed() != version:
+                raise RuntimeError('the new version was not installed')
+            if before == '200':  # otherwise the page cannot be reached from the server itself
+                for _ in range(15):
+                    time.sleep(2)
+                    after = probe()
+                    if after == '200':
+                        break
+                else:
+                    raise RuntimeError(f'the interface does not answer after the update ({after})')
+            state = 'done'
+        except Exception as e:
+            print(f'ERROR: {e}', file=log, flush=True)
+            state = 'failed'
+            if saved:
+                try:
+                    restore(log)
+                except Exception as e2:
+                    print(f'ERROR: the previous version could not be put back: {e2}. Copies are in {BACKUP}', file=log, flush=True)
+    syslog.syslog(syslog.LOG_INFO if state == 'done' else syslog.LOG_ERR, f'update from {old} to {version}: {state}')
+    write_status(state=state, **{'from': old, 'to': version})
+    shutil.rmtree(STAGE, ignore_errors=True)
+
+
+ACTIONS = {'status': do_status, 'check': do_check, 'install': do_install, 'source': do_source}
+
+
+def main():
+    os.umask(0o077)
+    syslog.openlog('ftpadmin-update', 0, syslog.LOG_AUTHPRIV)
+    os.makedirs(STORE, mode=0o700, exist_ok=True)
+    if len(sys.argv) == 3 and sys.argv[1] == 'apply' and VERSION.fullmatch(sys.argv[2]):
+        return apply(sys.argv[2])  # sudo allows no arguments, only root gets here
+    try:
+        req = json.loads(sys.stdin.read(65536))
+        if not isinstance(req, dict) or req.get('action') not in ACTIONS:
+            raise Problem('bad_request', 400)
+        with open(LOCK, 'w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            out = ACTIONS[req['action']](req)
+        by = repr(str(req.get('by', ''))[:32])
+        if req['action'] == 'install':
+            syslog.syslog(f"update to {out['to']} started by {by}")
+        elif out.get('changed'):
+            syslog.syslog(f"update address set to {out['url']} by {by}")
+        out['ok'] = True
+    except Problem as p:
+        out = {'error': p.key, 'status': p.status, 'field': p.field}
+    except json.JSONDecodeError:
+        out = {'error': 'bad_request', 'status': 400}
+    except Exception as e:  # details go to the system log, not to the browser
+        syslog.syslog(syslog.LOG_ERR, f'{type(e).__name__}: {e}'.replace('\n', ' ')[:900])
+        out = {'error': 'upd_failed', 'status': 500}
+    print(json.dumps(out, ensure_ascii=True))
+
+
+main()

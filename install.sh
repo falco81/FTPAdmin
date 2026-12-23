@@ -1,12 +1,17 @@
 #!/bin/bash
 # Installs or updates ftpadmin on Enterprise Linux 9. Safe to run again: accounts, admins and settings stay.
 # The web interface is published at https://HOST/admin/
+# With --update it asks nothing and interrupts no transfers; the live update in the interface uses it.
 # Optional environment: FTP_BASE, FTP_UID, FTP_GID, FTPADMIN_HOST, SMB_ROOTS
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 die(){ echo "ERROR: $*" >&2; exit 1; }
 CONF=/etc/ftpadmin/config.php
 PURE=/etc/pure-ftpd/pureftpd-mysql.conf
+HTTPD=/etc/httpd/conf.d/ftpadmin.conf
+DB_UPDATE=/etc/ftpadmin/update.cnf # database sign-in used only by --update, readable by root
+UPDATE=''
+case "${1:-}" in '') ;; --update) UPDATE=1 ;; *) die "unknown option $1" ;; esac
 
 [ "$(id -u)" = 0 ] || die "run this as root"
 grep -q 'release 9' /etc/redhat-release || die "Enterprise Linux 9 is required"
@@ -22,7 +27,9 @@ pick(){ local v="$1"; [ -n "$v" ] || v="$(prev "$2")"; echo "${v:-$3}"; }
 BASE="$(pick "${FTP_BASE:-}" base_dir /data/ftp)"
 FUID="$(pick "${FTP_UID:-}" uid 2001)"
 FGID="$(pick "${FTP_GID:-}" gid 2001)"
-HOST="${FTPADMIN_HOST:-$(hostname -f)}"
+HOST="${FTPADMIN_HOST:-}"
+if [ -z "$HOST" ] && [ -f $HTTPD ]; then HOST="$(sed -nE 's#.*"https://([A-Za-z0-9.-]+)/admin.*#\1#p' $HTTPD | head -n 1)"; fi
+HOST="${HOST:-$(hostname -f)}"
 [[ "$BASE" =~ ^/[A-Za-z0-9._/-]+$ && "$BASE" != / && -d "$BASE" ]] || die "FTP folder $BASE does not exist or has an unsupported name"
 [[ "$FUID" =~ ^[1-9][0-9]{2,8}$ && "$FGID" =~ ^[1-9][0-9]{2,8}$ ]] || die "FTP_UID and FTP_GID must be numbers, 100 or higher"
 [[ "$HOST" =~ ^[A-Za-z0-9.-]+$ ]] || die "invalid host name $HOST"
@@ -43,17 +50,22 @@ else
 fi
 echo "Host $HOST, FTP folder $BASE, uid $FUID, gid $FGID"
 
+if [ -n "$UPDATE" ]; then
+  [ -f $CONF ] && [ -f $DB_UPDATE ] || die "ftpadmin 1.3 or newer is not installed yet, run install.sh without --update"
+  sql(){ mariadb --defaults-file=$DB_UPDATE -N -B "$@"; }
+else
 if [ -z "${MYSQL_PWD+x}" ]; then read -rsp "MariaDB root password: " MYSQL_PWD; echo; fi
 export MYSQL_PWD
 sql(){ mariadb -uroot -N -B "$@"; }
+fi
 sql -e 'SELECT 1' >/dev/null || die "MariaDB sign-in failed"
 SOCK="$(sql -e 'SELECT @@socket')"
 
 echo "[1/6] User and files"
 id ftpadmin &>/dev/null || useradd --system --user-group --home-dir /var/lib/ftpadmin --no-create-home --shell /sbin/nologin ftpadmin
 rm -rf /opt/ftpadmin.new; mkdir -p /opt/ftpadmin.new
-cp -r public src bin libexec /opt/ftpadmin.new/
-chown -R root:root /opt/ftpadmin.new; chmod -R u=rwX,go=rX /opt/ftpadmin.new; chmod 755 /opt/ftpadmin.new/bin/ftpadmin /opt/ftpadmin.new/libexec/samba-helper
+cp -r VERSION public src bin libexec /opt/ftpadmin.new/
+chown -R root:root /opt/ftpadmin.new; chmod -R u=rwX,go=rX /opt/ftpadmin.new; chmod 755 /opt/ftpadmin.new/bin/ftpadmin /opt/ftpadmin.new/libexec/*-helper
 rm -rf /opt/ftpadmin.old; if [ -d /opt/ftpadmin ]; then mv /opt/ftpadmin /opt/ftpadmin.old; fi
 mv /opt/ftpadmin.new /opt/ftpadmin; rm -rf /opt/ftpadmin.old
 ln -sf /opt/ftpadmin/bin/ftpadmin /usr/local/sbin/ftpadmin
@@ -63,10 +75,24 @@ install -d -o ftpadmin -g ftpadmin -m 750 /var/log/ftpadmin
 
 echo "[2/6] Database"
 sql < deploy/schema.sql
-DBPW=$(openssl rand -hex 24)
-sql <<SQL
+if [ -n "$UPDATE" ]; then
+  DBPW="$(prev db_password)"
+  [ -n "$DBPW" ] || die "the database password is missing in $CONF"
+else
+  DBPW=$(openssl rand -hex 24)
+  UPPW=$(openssl rand -hex 24)
+  sql <<SQL
 CREATE USER IF NOT EXISTS ftpadmin@localhost;
 ALTER USER ftpadmin@localhost IDENTIFIED BY '$DBPW';
+CREATE USER IF NOT EXISTS ftpadmin_update@localhost;
+ALTER USER ftpadmin_update@localhost IDENTIFIED BY '$UPPW';
+GRANT ALL PRIVILEGES ON ftpadmin.* TO ftpadmin_update@localhost WITH GRANT OPTION;
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX ON pureftpd.* TO ftpadmin_update@localhost WITH GRANT OPTION;
+SQL
+  (umask 077; printf '[client]\nuser=ftpadmin_update\npassword=%s\nsocket=%s\n' "$UPPW" "$SOCK" > $DB_UPDATE)
+  chown root:root $DB_UPDATE; chmod 600 $DB_UPDATE
+fi
+sql <<SQL
 GRANT SELECT, INSERT, UPDATE, DELETE ON pureftpd.ftpd TO ftpadmin@localhost;
 GRANT SELECT, UPDATE (password_hash) ON ftpadmin.admins TO ftpadmin@localhost;
 GRANT SELECT, INSERT, DELETE ON ftpadmin.login_attempts TO ftpadmin@localhost;
@@ -84,6 +110,7 @@ return [
     'cmd_who' => ['/usr/bin/sudo', '-n', '/usr/sbin/pure-ftpwho', '-n', '-s'],
     'cmd_log' => ['/usr/bin/sudo', '-n', '/usr/bin/tail', '-n', '1000', '/var/log/pureftpd.log'],
     'cmd_samba' => $SMB_CMD,
+    'cmd_update' => ['/usr/bin/sudo', '-n', '/opt/ftpadmin/libexec/update-helper'],
 ];
 PHP
 )
@@ -121,6 +148,7 @@ PY
 fi
 
 echo "[3/6] pure-ftpd"
+PURE_BEFORE="$(sha256sum < $PURE)"
 sed -i -E 's/^MYSQLCrypt.*/MYSQLCrypt      crypt/; s/ipaccess LIKE "\\R"/"\\R" LIKE ipaccess/g' $PURE
 chmod 600 $PURE
 touch /var/log/pureftpd.log
@@ -129,12 +157,27 @@ echo "[4/6] sudo, PHP-FPM, Apache"
 visudo -cqf deploy/ftpadmin-sudoers || die "sudoers file is not valid"
 install -m 440 deploy/ftpadmin-sudoers /etc/sudoers.d/ftpadmin
 sed "s#@BASE@#$BASE#" deploy/ftpadmin-fpm.conf > /etc/php-fpm.d/ftpadmin.conf
-sed "s#@HOST@#$HOST#" deploy/ftpadmin-httpd.conf > /etc/httpd/conf.d/ftpadmin.conf
-chmod 644 /etc/php-fpm.d/ftpadmin.conf /etc/httpd/conf.d/ftpadmin.conf
+# Addresses allowed in "Require ip" are a local setting and stay. A file changed in another way is not replaced at all.
+ALLOW=()
+if [ -f $HTTPD ]; then mapfile -t ALLOW < <(sed -nE 's/^\s*Require ip\s+(.*\S)\s*$/\1/p' $HTTPD)
+else ALLOW=("127.0.0.1 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7 fe80::/10"); ALLOW+=("${ALLOW[0]}"); fi
+if [ ${#ALLOW[@]} = 2 ] && [[ "${ALLOW[*]}" =~ ^[0-9A-Fa-f.:/\ ]+$ ]]; then
+  sed "s#@HOST@#$HOST#; s#@ALLOW_PAGE@#${ALLOW[0]}#; s#@ALLOW_API@#${ALLOW[1]}#" deploy/ftpadmin-httpd.conf > $HTTPD
+else
+  DEFAULT="127.0.0.1 ::1"
+  sed "s#@HOST@#$HOST#; s#@ALLOW_PAGE@#$DEFAULT#; s#@ALLOW_API@#$DEFAULT#" deploy/ftpadmin-httpd.conf > $HTTPD.new
+  echo "  WARNING: $HTTPD has local changes and was kept. Compare it with $HTTPD.new"
+fi
+chmod 644 /etc/php-fpm.d/ftpadmin.conf $HTTPD
 install -m 644 deploy/ftpadmin-logrotate /etc/logrotate.d/ftpadmin
 php-fpm -t; apachectl -t
 systemctl enable php-fpm >/dev/null 2>&1 || true
-systemctl restart php-fpm httpd pure-ftpd
+if [ -n "$UPDATE" ]; then
+  systemctl reload-or-restart php-fpm httpd
+  [ "$PURE_BEFORE" = "$(sha256sum < $PURE)" ] || systemctl restart pure-ftpd
+else
+  systemctl restart php-fpm httpd pure-ftpd
+fi
 
 echo "[5/6] Web admin"
 if [ "$(sql -e 'SELECT COUNT(*) FROM ftpadmin.admins')" = 0 ]; then
@@ -142,6 +185,7 @@ if [ "$(sql -e 'SELECT COUNT(*) FROM ftpadmin.admins')" = 0 ]; then
 fi
 
 echo "[6/6] Check"
+su -s /bin/bash ftpadmin -c "php -r 'require \"/opt/ftpadmin/src/lib.php\"; q(\"SELECT id FROM ftpadmin.admins LIMIT 1\"); accounts();'" || die "the application cannot read the database"
 chk(){ printf '  %-42s %s\n' "$1" "$(curl -sk -o /dev/null -w '%{http_code} %{redirect_url}' "${@:2}")"; }
 chk "page (200)" "https://$HOST/admin/"
 chk "HTTP redirects (301)" "http://$HOST/admin/"
@@ -153,5 +197,6 @@ su -s /bin/bash ftpadmin -c 'sudo -n /usr/sbin/pure-ftpwho -n -s >/dev/null && s
 if [ "$SMB_CMD" != null ]; then
   su -s /bin/bash ftpadmin -c 'echo "{\"action\":\"shares\"}" | sudo -n /opt/ftpadmin/libexec/samba-helper' 2>/dev/null | grep -q '"ok": true' && echo "  Samba management: OK" || echo "  Samba management: FAILED, see journalctl -t ftpadmin-samba"
 fi
+su -s /bin/bash ftpadmin -c 'echo "{\"action\":\"status\"}" | sudo -n /opt/ftpadmin/libexec/update-helper' 2>/dev/null | grep -q '"ok": true' && echo "  live updates: OK" || echo "  live updates: FAILED, see journalctl -t ftpadmin-update"
 W=$(sql -e "SELECT GROUP_CONCAT(User) FROM pureftpd.ftpd WHERE Password NOT LIKE '\$6\$%'"); [ "$W" = NULL ] || echo "  WARNING, these accounts need a new password: $W"
-echo "Done: https://$HOST/admin/"
+echo "Done, version $(cat VERSION): https://$HOST/admin/"

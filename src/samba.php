@@ -25,14 +25,7 @@ function samba_action(string $action, array $in): array
         session_write_close(); // reading may be slow, other requests need not wait
     }
     unset($in['background']);
-    $raw = run_fixed(config()['cmd_samba'], json_encode(['action' => $action, 'by' => $_SESSION['name']] + $in, JSON_THROW_ON_ERROR));
-    $out = json_decode($raw ?? '', true);
-    if (!is_array($out)) {
-        throw new ApiError('smb_failed', 500);
-    }
-    if (isset($out['error'])) {
-        throw new ApiError((string) $out['error'], (int) ($out['status'] ?? 500), $out['field'] ?? null);
-    }
+    $out = run_helper(config()['cmd_samba'], ['action' => $action, 'by' => $_SESSION['name']] + $in, 'smb_failed');
     if ($write) {
         samba_audit($action, $in, $out);
     }

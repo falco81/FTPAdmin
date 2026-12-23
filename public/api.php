@@ -2,6 +2,7 @@
 declare(strict_types=1);
 require dirname(__DIR__) . '/src/lib.php';
 require dirname(__DIR__) . '/src/samba.php';
+require dirname(__DIR__) . '/src/update.php';
 
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
@@ -78,6 +79,9 @@ try {
         default:
             if (str_starts_with($action, 'smb_')) {
                 reply(samba_action(substr($action, 4), $in));
+            }
+            if (str_starts_with($action, 'update_')) {
+                reply(update_action(substr($action, 7), $in));
             }
             throw new ApiError('bad_request', 400);
     }

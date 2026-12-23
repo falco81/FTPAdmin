@@ -1,5 +1,6 @@
 import { addButton, app, breakable, busy, bytes, call, closeSheet, complain, confirmBox, duration, fact, field, fresh, gauge, h, handle, head, hooks, icon, langSwitch, live, num, openSession, page, passwordField, poll, relabel, rowSwitch, sheetForm, speed, state, stopPolling, t, table, themeButton, toast, toggle, undisturbed, when } from './ui.js';
 import { viewShares, viewPeople, viewConnections, viewServer } from './samba.js';
+import { viewUpdate } from './update.js';
 
 /* ---------- sign in: the form is the one bay pulled out of the rack ---------- */
 function showLogin(message = null) {
@@ -28,8 +29,8 @@ function showLogin(message = null) {
 }
 
 /* ---------- application frame ---------- */
-const views = { accounts: viewAccounts, activity: viewActivity, shares: viewShares, people: viewPeople, connections: viewConnections, server: viewServer, history: viewHistory, settings: viewSettings };
-const sections = [['ftp', ['accounts', 'activity']], ['samba', ['shares', 'people', 'connections', 'server']], ['history', ['history']], ['settings', ['settings']]];
+const views = { accounts: viewAccounts, activity: viewActivity, shares: viewShares, people: viewPeople, connections: viewConnections, server: viewServer, history: viewHistory, settings: viewSettings, update: viewUpdate };
+const sections = [['ftp', ['accounts', 'activity']], ['samba', ['shares', 'people', 'connections', 'server']], ['history', ['history']], ['settings', ['settings', 'update']]];
 let tabs;
 function showApp() {
   page.main = h('main', { id: 'main', tabindex: '-1' });
@@ -53,7 +54,7 @@ function route() {
   const mark = (a, on) => on ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current');
   for (const a of document.querySelectorAll('nav.main a')) mark(a, a.dataset.section === section[0]);
   tabs.hidden = section[1].length < 2;
-  tabs.replaceChildren(...section[1].map((p) => { const a = h('a', { href: '#' + p, t: () => t(p) }); mark(a, p === v); return a; }));
+  tabs.replaceChildren(...section[1].map((p) => { const a = h('a', { href: '#' + p, t: () => t(p === 'settings' ? 'password' : p) }); mark(a, p === v); return a; }));
   tabs.querySelector('[aria-current]')?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
   stopPolling(); page.token++;
   page.main.replaceChildren(); views[v](page.token).catch(complain);

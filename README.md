@@ -24,6 +24,7 @@ A small, self-hosted web interface for a file server: [Pure-FTPd](https://www.pu
 **Everywhere**
 
 - History of sign-ins and every change
+- Live updates from signed releases, with a return to the previous version when something fails
 - English and Czech, switched in place without losing a half-filled form
 - Dark and light theme, responsive down to phones
 
@@ -113,12 +114,26 @@ Pure-FTPd 1.0.50 removed MD5 and SHA-1. With `MYSQLCrypt md5` left in place, new
 
 ## Updating
 
+Open **Settings, Updates** and choose **Check for updates**. The interface lists every newer version with its changes and installs the one you pick. FTP transfers and Samba keep running, and nobody has to sign in again. If the new version does not install or does not answer, the previous one comes back with its configuration.
+
+Versions before 1.3.0 have to be updated once by hand, which also works at any later time:
+
 ```bash
 git pull
 bash install.sh
 ```
 
-Accounts, admins and settings stay. The database password of the application is replaced on every run.
+Accounts, admins and settings stay, including the host name and the addresses in `Require ip`. If `/etc/httpd/conf.d/ftpadmin.conf` was changed in another way, it is kept and the new one is saved next to it as `ftpadmin.conf.new`. The database passwords are replaced when you run the installer by hand.
+
+### Where updates come from
+
+The default is the folder `release/` of this repository. Another address can be set on the same page: any HTTPS folder with the same files works, for example `https://updates.example.com/ftpadmin/`. The signature is checked in the same way wherever the files come from. The server needs access to that address, and for GitHub to `raw.githubusercontent.com` and, optionally, `api.github.com`.
+
+### Checking a package by hand
+
+```bash
+openssl dgst -sha512 -verify libexec/release.pub -signature release/ftpadmin-1.3.0.tar.gz.sig release/ftpadmin-1.3.0.tar.gz
+```
 
 ## Notes on Samba
 
@@ -147,9 +162,11 @@ ftpadmin unblock      # clear blocked sign-ins
 - Sessions end after 30 minutes without activity or 12 hours in total. Changing a password signs out all other browsers.
 - Every request carries a CSRF token, and a strict Content Security Policy allows no inline or third-party code.
 - The application has its own system user, PHP-FPM pool and database user. It cannot change or delete history.
-- `sudo` allows exactly two read-only commands (`pure-ftpwho` and `tail` on the transfer log) and one Samba helper.
+- `sudo` allows exactly two read-only commands (`pure-ftpwho` and `tail` on the transfer log), the Samba helper and the update helper.
 - The Samba helper runs as root, takes no arguments and checks every value itself, even if the web application were compromised. It knows a fixed list of operations, writes only known options, shares only folders inside `SMB_ROOTS`, follows no symbolic links and never sends password hashes out.
-- Changes made through the helper are also in the system log: `journalctl -t ftpadmin-samba`.
+- Updates are signed with RSA-4096. The list of releases, the package and the list of files inside it each have a signature, checked as root before anything is unpacked. The web application can only pick a listed version newer than the installed one.
+- The database user `ftpadmin_update` can change the tables of FTPAdmin and Pure-FTPd. Its password is in `/etc/ftpadmin/update.cnf`, readable only by root.
+- Changes made through the Samba helper are also in the system log: `journalctl -t ftpadmin-samba`.
 - A web admin controls who can read and change files on this server. Give the role only to people you would trust with that.
 
 Folders are checked when an account is saved, so a new account cannot point outside `FTP_BASE`, not even through a symbolic link.
@@ -164,6 +181,7 @@ Found a vulnerability? Please [report it privately](https://github.com/falco81/F
 | 403 when opening the page | Your address is outside the ranges in `Require ip` |
 | Activity is not available | `sudo -l -U ftpadmin` and `/etc/sudoers.d/ftpadmin` |
 | A Samba operation failed | `journalctl -t ftpadmin-samba` |
+| An update failed | Show details on the page, `/var/lib/ftpadmin-update/update.log`, `journalctl -t ftpadmin-update` |
 | Samba pages are missing | Install Samba and run `install.sh` again |
 | An account cannot sign in | Allowed address, the switch in the list, or a password in the old format |
 
@@ -174,9 +192,9 @@ This removes the interface, its history and its copies of `smb.conf`. FTP accoun
 ```bash
 rm -f /etc/httpd/conf.d/ftpadmin.conf /etc/php-fpm.d/ftpadmin.conf /etc/sudoers.d/ftpadmin /etc/logrotate.d/ftpadmin /usr/local/sbin/ftpadmin
 systemctl restart php-fpm httpd
-rm -rf /opt/ftpadmin /etc/ftpadmin /var/lib/ftpadmin /var/lib/ftpadmin-samba /var/log/ftpadmin
+rm -rf /opt/ftpadmin /etc/ftpadmin /var/lib/ftpadmin /var/lib/ftpadmin-samba /var/lib/ftpadmin-update /var/log/ftpadmin
 userdel ftpadmin
-mariadb -uroot -p -e "DROP DATABASE ftpadmin; DROP USER ftpadmin@localhost;"
+mariadb -uroot -p -e "DROP DATABASE ftpadmin; DROP USER ftpadmin@localhost, ftpadmin_update@localhost;"
 ```
 
 ## Project layout
@@ -184,11 +202,24 @@ mariadb -uroot -p -e "DROP DATABASE ftpadmin; DROP USER ftpadmin@localhost;"
 ```
 public/    page, API endpoint and assets, the only folder Apache serves
 src/       application logic
-libexec/   root helper for Samba
+libexec/   root helpers for Samba and updates, public key of releases
 bin/       command-line tool for web admins
 deploy/    database schema and configuration templates
 docs/      screenshots
+release/   signed packages and their list
+tools/     script that builds and signs a release
 ```
+
+## Making a release
+
+1. Raise `VERSION` and add the version with its changes to the top of `CHANGELOG.md`.
+2. Build and sign the package with the private key, which is kept outside the repository:
+
+```bash
+python3 tools/release.py /path/to/ftpadmin-release-private.pem
+```
+
+3. Commit everything including `release/` and push it to `main`. From that moment servers offer the version.
 
 To add a language, copy one dictionary in `public/assets/i18n.js` and add its button to `langSwitch()` in `ui.js`.
 
