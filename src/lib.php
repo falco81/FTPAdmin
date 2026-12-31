@@ -10,7 +10,7 @@ const HASH_ROUNDS = 200000;
 
 final class ApiError extends RuntimeException
 {
-    public function __construct(public readonly string $key, public readonly int $status = 400, public readonly ?string $field = null)
+    public function __construct(public readonly string $key, public readonly int $status = 400, public readonly ?string $field = null, public readonly string $detail = '')
     {
         parent::__construct($key);
     }
@@ -361,7 +361,7 @@ function run_helper(array $cmd, array $request, string $failure): array
         throw new ApiError($failure, 500);
     }
     if (isset($out['error'])) {
-        throw new ApiError((string) $out['error'], (int) ($out['status'] ?? 500), $out['field'] ?? null);
+        throw new ApiError((string) $out['error'], (int) ($out['status'] ?? 500), $out['field'] ?? null, (string) ($out['detail'] ?? ''));
     }
     return $out;
 }

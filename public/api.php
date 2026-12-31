@@ -3,6 +3,7 @@ declare(strict_types=1);
 require dirname(__DIR__) . '/src/lib.php';
 require dirname(__DIR__) . '/src/samba.php';
 require dirname(__DIR__) . '/src/update.php';
+require dirname(__DIR__) . '/src/backup.php';
 
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
@@ -19,6 +20,23 @@ try {
         throw new ApiError('https_required', 403);
     }
     $site = $_SERVER['HTTP_SEC_FETCH_SITE'] ?? 'same-origin';
+    // Files of backups go through as they are, everything else is JSON.
+    $get = $_SERVER['REQUEST_METHOD'] === 'GET' && is_string($_GET['file'] ?? null);
+    $part = $_SERVER['REQUEST_METHOD'] === 'POST' && is_string($_GET['part'] ?? null) && is_string($_GET['offset'] ?? null) && ($_SERVER['CONTENT_TYPE'] ?? '') === 'application/octet-stream';
+    if (($get || $part) && $site === 'same-origin') {
+        start_session();
+        touch_session(false);
+        if (!isset($_SESSION['id'])) {
+            throw new ApiError('session_expired', 401);
+        }
+        if ($get) {
+            backup_download($_GET['file']);
+        }
+        if (!hash_equals($_SESSION['csrf'], (string) ($_SERVER['HTTP_X_CSRF_TOKEN'] ?? ''))) {
+            throw new ApiError('session_expired', 401);
+        }
+        reply(backup_part($_GET['part'], $_GET['offset']));
+    }
     if ($_SERVER['REQUEST_METHOD'] !== 'POST' || $site !== 'same-origin'
         || !str_starts_with($_SERVER['CONTENT_TYPE'] ?? '', 'application/json')) {
         throw new ApiError('bad_request', 400);
@@ -83,10 +101,13 @@ try {
             if (str_starts_with($action, 'update_')) {
                 reply(update_action(substr($action, 7), $in));
             }
+            if (str_starts_with($action, 'backup_')) {
+                reply(backup_action(substr($action, 7), $in));
+            }
             throw new ApiError('bad_request', 400);
     }
 } catch (ApiError $e) {
-    reply(['error' => $e->key, 'field' => $e->field], $e->status);
+    reply(['error' => $e->key, 'field' => $e->field, 'detail' => $e->detail], $e->status);
 } catch (Throwable $e) {
     error_log('ftpadmin: ' . get_class($e) . ': ' . $e->getMessage() . ' in ' . basename($e->getFile()) . ':' . $e->getLine());
     reply(['error' => 'server_error'], 500);

@@ -1,6 +1,19 @@
 {
   "versions": [
     {
+      "version": "1.4.0",
+      "date": "2026-12-31",
+      "notes": [
+        "Backups: one locked file with everything needed to build the server again. It holds FTPAdmin, FTP accounts, Samba users with their passwords, the whole /etc, both databases and the files of FTP accounts and shared folders.",
+        "Backups go to a folder of this server, SFTP, SCP, FTPS, FTP or a Windows share, up to 20 places at once. Each place can be tried before it is saved.",
+        "A schedule for every day or week, a limit of kept backups, and a regular check that the newest backup can really be restored.",
+        "Restore from the interface or with ftpadmin restore FILE. The current state is saved first and comes back when a restore fails.",
+        "An online update does not start while a backup or a restore is running."
+      ],
+      "size": 247356,
+      "sha256": "c721fa0f6a1e5e4120f763181b80c409e53d238f9a58a8c10ba9ef80e673cf62"
+    },
+    {
       "version": "1.3.1",
       "date": "2026-12-23",
       "notes": [

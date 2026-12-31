@@ -1,6 +1,7 @@
 import { addButton, app, breakable, busy, bytes, call, closeSheet, complain, confirmBox, duration, fact, field, fresh, gauge, h, handle, head, hooks, icon, langSwitch, live, num, openSession, page, passwordField, poll, relabel, rowSwitch, sheetForm, speed, state, stopPolling, t, table, themeButton, toast, toggle, undisturbed, when } from './ui.js';
 import { viewShares, viewPeople, viewConnections, viewServer } from './samba.js';
 import { viewUpdate } from './update.js';
+import { lookForProblem, viewBackups } from './backups.js';
 
 /* ---------- sign in: the form is the one bay pulled out of the rack ---------- */
 function showLogin(message = null) {
@@ -29,8 +30,8 @@ function showLogin(message = null) {
 }
 
 /* ---------- application frame ---------- */
-const views = { accounts: viewAccounts, activity: viewActivity, shares: viewShares, people: viewPeople, connections: viewConnections, server: viewServer, history: viewHistory, settings: viewSettings, update: viewUpdate };
-const sections = [['ftp', ['accounts', 'activity']], ['samba', ['shares', 'people', 'connections', 'server']], ['history', ['history']], ['settings', ['settings', 'update']]];
+const views = { accounts: viewAccounts, activity: viewActivity, shares: viewShares, people: viewPeople, connections: viewConnections, server: viewServer, backups: viewBackups, history: viewHistory, settings: viewSettings, update: viewUpdate };
+const sections = [['ftp', ['accounts', 'activity']], ['samba', ['shares', 'people', 'connections', 'server']], ['backups', ['backups']], ['history', ['history']], ['settings', ['settings', 'update']]];
 let tabs;
 function showApp() {
   page.main = h('main', { id: 'main', tabindex: '-1' });
@@ -44,7 +45,7 @@ function showApp() {
         try { state.csrf = (await call('logout')).csrf; showLogin(); } catch (e) { complain(e); }
       } }))),
     tabs, page.main);
-  route();
+  route(); lookForProblem();
 }
 function route() {
   if (!state.admin) return;
@@ -202,5 +203,6 @@ async function viewSettings() {
 
 /* ---------- start ---------- */
 hooks.signedOut = showLogin;
+setInterval(lookForProblem, 300000);
 relabel();
 openSession().then(() => state.admin ? showApp() : showLogin()).catch((e) => showLogin(e.key ?? 'server_error'));

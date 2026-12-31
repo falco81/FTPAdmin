@@ -56,7 +56,9 @@ export const PATHS = {
   sun: 'M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10M12 1.5v2.5M12 20v2.5M1.5 12H4M20 12h2.5M4.6 4.6l1.7 1.7M17.7 17.7l1.7 1.7M4.6 19.4l1.7-1.7M17.7 6.3l1.7-1.7',
   moon: 'M20.5 14.2A8.6 8.6 0 0 1 9.8 3.5a8.6 8.6 0 1 0 10.7 10.7z',
   close: 'M5 5l14 14M19 5L5 19', eye: 'M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12zM12 9.2a2.8 2.8 0 1 0 0 5.6 2.8 2.8 0 0 0 0-5.6',
-  up: 'M12 19V5M6 11l6-6 6 6', down: 'M12 5v14M6 13l6 6 6-6', plus: 'M12 5v14M5 12h14',
+  up: 'M12 19V5M6 11l6-6 6 6', down: 'M12 5v14M6 13l6 6 6-6', plus: 'M12 5v14M5 12h14', check: 'M4.5 12.5l5 5 10-11',
+  folder: 'M3 6.5h6.5l2 2.5H21v10.5H3z', terminal: 'M3 4.5h18v15H3zM7 9l3 3-3 3M12.5 15H17', lock: 'M5 11h14v9.5H5zM8 11V7.5a4 4 0 0 1 8 0V11',
+  network: 'M9 3h6v5H9zM3 16h6v5H3zM15 16h6v5h-6zM12 8v4M6 16v-4h12v4', share: 'M3 5h18v11H3zM8.5 20.5h7M12 16v4.5', trash: 'M4 6.5h16M9 6.5V4h6v2.5M6 6.5l1 14h10l1-14M10 10.5v6M14 10.5v6',
 };
 export function icon(name) {
   const s = document.createElementNS(NS, 'svg'), p = document.createElementNS(NS, 'path');
@@ -69,9 +71,9 @@ export function icon(name) {
 export const breakable = (p) => p.split(/(?<=\/)/).flatMap((x) => [x, document.createElement('wbr')]);
 
 /* ---------- server ---------- */
-export const hooks = { signedOut() {} };
+export const hooks = { signedOut() {}, language() {} };
 export const state = { csrf: '', admin: null, base: '', samba: false, accounts: [], online: [], storage: null, query: '' };
-export class ServerError extends Error { constructor(key, field) { super(key); this.key = key; this.field = field; } }
+export class ServerError extends Error { constructor(key, field, detail) { super(key); this.key = key; this.field = field; this.detail = detail; } }
 export async function call(action, data = {}) {
   let res, out;
   try {
@@ -84,7 +86,7 @@ export async function call(action, data = {}) {
     await openSession().catch(() => {});
     if (was || action === 'login') { closeSheet(true); hooks.signedOut(was ? 'session_expired' : 'bad_request'); }
   }
-  throw new ServerError(out.error ?? 'server_error', out.field);
+  throw new ServerError(out.error ?? 'server_error', out.field, out.detail);
 }
 export async function openSession() {
   const s = await call('session');
@@ -97,7 +99,12 @@ export function toast(f, bad = false) {
   if (box.showPopover) { if (box.matches(':popover-open')) box.hidePopover(); box.showPopover(); } // above an open sheet
   setTimeout(() => e.remove(), bad ? 8000 : 4500);
 }
-export const complain = (e) => { if (e.key !== 'session_expired') toast(() => t('e_' + (e.key ?? 'server_error')), true); if (!(e instanceof ServerError)) console.error(e); };
+/** A failure with its detail, which may be a message of another program. */
+export function errorText({ error, key = error ?? 'server_error', detail }) {
+  if (key === 'bak_field') return t('e_bak_field', { 0: t('bf_' + detail) });
+  return [t('e_' + key), detail].filter(Boolean).join(' ');
+}
+export const complain = (e) => { if (e.key !== 'session_expired') toast(() => errorText({ error: e.key, detail: e.detail }), true); if (!(e instanceof ServerError)) console.error(e); };
 
 /* ---------- shared controls ---------- */
 export const app = document.getElementById('app');
@@ -108,7 +115,7 @@ export function langSwitch() {
 export function setLang(code) {
   if (lang === code) return;
   lang = code; root.lang = code; remember('lang', code);
-  relabel();
+  relabel(); hooks.language();
   for (const b of document.querySelectorAll('[data-lang]')) b.setAttribute('aria-pressed', String(b.dataset.lang === code));
 }
 export function themeButton() {

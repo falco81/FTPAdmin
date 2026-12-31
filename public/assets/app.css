@@ -269,3 +269,104 @@ section>.lead{margin-bottom:14px}
 
 .releases-title{font-size:1.35rem;margin-bottom:12px}
 .source{max-width:760px}
+
+/* backups */
+nav a.problem::after{content:"!";display:inline-grid;place-items:center;width:1.25em;height:1.25em;margin-left:.45em;border-radius:50%;background:var(--stop);color:var(--ground);font:700 .8rem/1 var(--text)}
+#backups section{margin:0}
+#backups section>h2{margin-bottom:16px}
+.panel{padding:20px 22px;background:var(--bay);border-radius:6px}
+.good{color:var(--go)}
+.bad{color:var(--stop)}
+.warn{color:var(--accent)}
+.soft{color:var(--soft)}
+.small{min-height:36px;padding:.3em .85em}
+.mono{font:.88rem/1.5 ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+.inline{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px}
+.herohead{display:flex;align-items:center;gap:14px}
+.hero{display:grid;gap:18px}
+.hero h2{font-size:1.5rem}
+.hero dl{display:flex;flex-wrap:wrap;gap:12px 40px}
+.hero .row{margin:0}
+#backup-job:empty{display:none}
+.working{display:grid;gap:8px}
+.working p{display:flex;justify-content:space-between;gap:14px}
+.working span{color:var(--soft)}
+.busybar i{transition:width .4s;animation:working 1.6s ease-in-out infinite}
+@keyframes working{50%{opacity:.55}}
+.field>b,.field>div+.hint{display:block}
+.field>b{margin-bottom:5px}
+.remark{padding:12px 16px;background:var(--rack);border-radius:6px;color:var(--ink)}
+.remark>b{color:var(--accent)}
+.remark.bad{background:var(--stop-ground)}
+.remark.bad>b{color:var(--stop)}
+.remark.good>b{color:var(--go)}
+.field label.switch{display:inline-flex;margin:0}
+.remark p{margin-top:4px}
+.editor .remark .row{margin-top:12px}
+.remark ul{list-style:disc;padding-left:1.2em}
+.places+.remark{margin-top:12px}
+.places{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(360px,100%),1fr));gap:12px;padding:12px;background:var(--rack);border-radius:10px}
+.place{display:flex;flex-direction:column;gap:10px;min-width:0;padding:16px 18px;background:var(--bay);border-radius:4px}
+.place.off>:not(.placehead,.row),.place.off .placehead>:not(.switch){opacity:.6}
+.placehead{display:flex;align-items:center;gap:14px}
+.placehead>div{flex:1;min-width:0;overflow-wrap:anywhere}
+.placehead h3{font-size:1.25rem}
+.placehead p{color:var(--soft);font-size:.92rem;line-height:1.35}
+.place .hint{margin:0}
+.place .hint.bad,.hint.bad{color:var(--stop)}
+.hint.good{color:var(--go)}
+.hint.warn{color:var(--accent)}
+.place .row{margin-top:auto;gap:8px;align-items:center}
+.place .row .iconbtn,.stored .iconbtn{width:36px;height:36px;margin-left:auto}
+.kind-icon{display:grid;place-items:center;width:42px;height:42px;border-radius:4px;background:var(--rack);color:var(--accent);flex:none}
+.kind-icon .icon{width:22px;height:22px;stroke-width:1.8}
+.tags{display:flex;flex-wrap:wrap;gap:6px}
+.tag{display:inline-flex;align-items:center;gap:.35em;padding:.1em .6em;border:1px solid var(--line);border-radius:4px;font-size:.88rem}
+.tag.good,.tag.bad,.tag.warn{border-color:currentColor}
+.tag .icon{width:.95em;height:.95em;margin:0;stroke-width:2.6}
+.trials{padding:4px 0}
+.trials details+details{border-top:1px solid var(--line)}
+.trials summary{padding:8px 22px;font:inherit;flex-wrap:wrap;gap:4px 14px}
+.trials ul{display:grid;gap:5px;padding:2px 22px 16px 44px}
+.trials li{display:flex;gap:10px;overflow-wrap:anywhere}
+.trials li .icon{margin-top:.2em;color:var(--go)}
+.trials li.bad .icon{color:var(--stop)}
+.runs .hint{margin-top:3px}
+.runs .iconbtn{width:36px;height:36px}
+.runs .iconbtn .icon{margin:0}
+.runs td:nth-child(2){min-width:240px}
+dialog.editor{width:min(880px,calc(100vw - 24px));max-width:none;max-height:calc(100dvh - 24px);margin:auto;padding:0;border:0;border-radius:10px;overflow:hidden;background:var(--ground);color:var(--ink);box-shadow:var(--shadow)}
+dialog.editor[open],.ask[open] form{display:flex;flex-direction:column}
+.ask form{min-height:0;max-height:calc(100dvh - 24px)}
+dialog.editor.slim{width:min(520px,calc(100vw - 24px))}
+dialog.editor::backdrop{background:rgba(4,20,25,.6)}
+.editor header,.editor footer{display:flex;align-items:center;gap:10px;flex:none;flex-wrap:wrap;padding:14px 24px;background:var(--rack)}
+.editor header{justify-content:space-between;flex-wrap:nowrap}
+.editor header h2{font-size:1.4rem;min-width:0;overflow-wrap:anywhere}
+.editor footer{justify-content:flex-end}
+.editor .body{overflow:auto;padding:22px 24px 28px;display:grid;gap:22px;align-content:start;grid-template-columns:minmax(0,1fr)}
+.editor section{margin:0;display:grid;gap:14px;grid-template-columns:minmax(0,1fr)}
+.editor section.duo{grid-template-columns:repeat(auto-fill,minmax(min(290px,100%),1fr))}
+.editor section+section{padding-top:20px;border-top:1px solid var(--line)}
+.editor section h3{font-size:1.2rem}
+.editor .row{margin:0}
+.editor .hint,.editor .error{margin-top:5px}
+.editor .check{padding:4px 0}
+.editor pre{margin:0}
+.editor details summary{font:inherit;font-weight:600}
+.editor .error:empty{display:none}
+.duo{grid-template-columns:repeat(auto-fill,minmax(min(290px,100%),1fr))}
+textarea{display:block;width:100%;min-height:96px;padding:.6em .75em;resize:vertical;background:var(--field);color:inherit;border:1px solid var(--ctl);border-radius:6px;font:.88rem/1.5 ui-monospace,Consolas,monospace}
+.copyable{display:flex;align-items:center;gap:10px;padding:8px 10px 8px 14px;background:var(--rack);border-radius:6px;min-width:0}
+.copyable code{flex:1;min-width:0;overflow-wrap:anywhere;font:.85rem/1.5 ui-monospace,Consolas,monospace}
+.kinds{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr));gap:10px}
+.kinds button{display:flex;align-items:flex-start;gap:14px;padding:16px;text-align:left;background:var(--bay)}
+.kinds button:hover{background:var(--bay-hi)}
+.kinds b{display:block;font:650 1.15rem var(--display)}
+.kinds small{display:block;margin-top:2px;font-size:.92rem;line-height:1.4;color:var(--soft)}
+.stored{display:grid;gap:8px}
+.stored li{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px 18px;padding:12px 16px;background:var(--bay);border-radius:4px}
+.stored li>div:first-child{flex:1 1 260px;min-width:0}
+@media (max-width:760px){nav.main{overflow-x:auto}.hero .row button{flex:1 1 auto}
+.runs thead{display:none}.runs tr{display:grid;padding:10px 0;border-top:1px solid var(--line);position:relative}.runs tr:first-child{border:0}.runs td{border:0;padding:2px 16px;text-align:left}.runs td:last-child{position:absolute;top:4px;right:0}}
+@media (max-width:480px){.panel{padding:16px}.editor .body,.editor header,.editor footer{padding-inline:16px}}

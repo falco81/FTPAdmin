@@ -26,7 +26,8 @@ UNIT = 'ftpadmin-update.service'
 HTTPD = '/etc/httpd/conf.d/ftpadmin.conf'
 # Everything the installer may change, restored when an update fails.
 SAVED = [APP, '/etc/ftpadmin', '/etc/sudoers.d/ftpadmin', '/etc/php-fpm.d/ftpadmin.conf', HTTPD,
-         '/etc/logrotate.d/ftpadmin', '/etc/pure-ftpd/pureftpd-mysql.conf', '/usr/local/sbin/ftpadmin']
+         '/etc/logrotate.d/ftpadmin', '/etc/pure-ftpd/pureftpd-mysql.conf', '/usr/local/sbin/ftpadmin',
+         '/etc/systemd/system/ftpadmin-backup.service', '/etc/systemd/system/ftpadmin-backup.timer']
 MAX_INDEX, MAX_PACKAGE, MAX_UNPACKED = 1_000_000, 30_000_000, 100_000_000
 VERSION = re.compile(r'(0|[1-9]\d{0,4})\.(0|[1-9]\d{0,4})\.(0|[1-9]\d{0,4})')
 ENV = {'PATH': '/usr/local/sbin:/usr/sbin:/usr/bin', 'LC_ALL': 'C.UTF-8'}
@@ -214,12 +215,23 @@ def do_check(req):
     return {'version': installed(), 'versions': [{k: v[k] for k in fields} for v in newer(releases()[1])]}
 
 
+def backup_running():
+    try:
+        with open('/run/ftpadmin-backup.lock', 'w') as f:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+
+
 def do_install(req):
     version = req.get('version')
     if not isinstance(version, str) or not VERSION.fullmatch(version):
         raise Problem('bad_request', 400)
     if read_status()['state'] == 'running':
         raise Problem('upd_busy', 409)
+    if backup_running():
+        raise Problem('bak_busy', 409)
     base, versions = releases()
     entry = next((v for v in newer(versions) if v['version'] == version), None)
     if entry is None:
@@ -276,6 +288,7 @@ def restore(log):
             os.rename(path + '.restore', path)
         else:
             remove(path)
+    run('systemctl', 'daemon-reload')
     run('systemctl', 'reload-or-restart', 'php-fpm', 'httpd')
 
 

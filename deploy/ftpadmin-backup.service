@@ -1,0 +1,10 @@
+[Unit]
+Description=FTPAdmin scheduled backups
+ConditionPathExists=/opt/ftpadmin/libexec/backup-helper
+After=mariadb.service network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /opt/ftpadmin/libexec/backup-helper tick
+TimeoutStartSec=72h
+LogLevelMax=notice

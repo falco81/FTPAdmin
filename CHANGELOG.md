@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.0 (2026-12-31)
+
+- Backups: one locked file with everything needed to build the server again. It holds FTPAdmin, FTP accounts, Samba users with their passwords, the whole `/etc`, both databases and the files of FTP accounts and shared folders.
+- Backups go to a folder of this server, SFTP, SCP, FTPS, FTP or a Windows share, up to 20 places at once. Each place can be tried before it is saved.
+- A schedule for every day or week, a limit of kept backups, and a regular check that the newest backup can really be restored.
+- Restore from the interface or with `ftpadmin restore FILE`. The current state is saved first and comes back when a restore fails.
+- An online update does not start while a backup or a restore is running.
+
 ## 1.3.1 (2026-12-23)
 
 - `install.sh` without a parameter does only the first installation. An installed version is upgraded with `install.sh --upgrade`, and `install.sh --help` explains the options.

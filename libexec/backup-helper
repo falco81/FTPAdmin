@@ -1,0 +1,949 @@
+#!/usr/bin/python3 -I
+"""Root helper of FTPAdmin for backups.
+
+Runs through sudo without arguments, reads one JSON request from the first line of standard
+input and prints one JSON answer. Contents of an uploaded part follow the request, contents of
+a downloaded file follow the answer. The web application is not trusted: every value is checked
+here, passwords and keys of the places never leave this program except for an SSH key somebody
+asks for, and only backups made by this server can be restored through it.
+
+With an argument, which sudo does not allow, it serves root:
+  tick                     every minute from ftpadmin-backup.timer
+  job                      work asked for by the interface, as a separate systemd unit
+  backup, restore FILE     the command line, see bin/ftpadmin
+"""
+import sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, '/opt/ftpadmin/libexec')
+import contextlib, fcntl, getpass, glob, hashlib, json, os, re, secrets, shutil, stat, syslog, time
+from backup import common, content, places, restore
+from backup.common import FILES, JOB, JOB_LOCK, Problem, STORE, WORK, edit_log, edit_state, note, private, run
+
+UNIT, UPDATE_UNIT = 'ftpadmin-backup-job.service', 'ftpadmin-update.service'
+LIMIT = 72 * 3600  # seconds one work may take, terabytes need their time
+KEEP = 12 * 3600  # seconds a prepared file waits
+TOKEN = re.compile(r'[0-9a-f]{32}')
+MAX_PLACES, MAX_PASSWORDS = 20, 10
+PLAN = 'schedule'
+SECRETS = ('password', 'key', 'keyPass', 'clientKey')
+FIELDS = {'id': '', 'kind': '', 'name': '', 'enabled': True, 'path': '', 'host': '', 'port': 0, 'user': '', 'pub': '', 'sshCert': '', 'hostKey': '', 'passive': True,
+          'implicit': False, 'tlsCheck': 'system', 'ca': '', 'pin': '', 'clientCert': '', 'clientCertInfo': None, 'share': '', 'domain': '', 'smbEncrypt': True,
+          **{s: '' for s in SECRETS}}
+
+
+# ---------- one work at a time ----------
+
+def busy():
+    """Whether some work holds the lock right now."""
+    try:
+        with common.locked(JOB_LOCK, wait=False):
+            return False
+    except Problem:
+        return True
+
+
+def job():
+    j = common.read_json(JOB, {'id': 0, 'kind': '', 'running': False, 'ok': True})
+    if j['running'] and not busy() and time.time() - j.get('at', 0) > 20:
+        j.update(running=False, ok=False, error='bak_interrupted', detail='')
+    return j
+
+
+class Work:
+    """The running work, as the interface shows it."""
+
+    def __init__(self, kind, by, number=None):
+        self.j = {'id': number or time.time_ns() // 1000, 'kind': kind, 'by': by, 'running': True, 'at': int(time.time()), 'step': '', 'what': '', 'done': 0, 'whole': 0, 'ok': False}
+        self.save()
+
+    def save(self, **more):
+        self.j.update(more)
+        common.write_json(JOB, self.j)
+
+    def step(self, whole):
+        def step(n, name, what=''):
+            self.save(done=n, whole=whole, step=name, what=what)
+        return step
+
+
+def execute(kind, by, act, number=None, wait=False):
+    """Runs a work under the lock and keeps its result."""
+    with common.locked(JOB_LOCK, wait=wait):
+        w = Work(kind, by, number)
+        try:
+            act(w)
+            w.save(running=False, ok=True)
+        except Exception as e:
+            key, detail = common.split(e)
+            w.save(running=False, ok=False, error=key, detail=detail)
+            raise
+
+
+def start(req, kind, **more):
+    """Gives a work to systemd: it takes longer than a request and must survive a restart of PHP-FPM."""
+    if updating():
+        raise Problem('upd_busy', status=409)
+    if job()['running'] or busy():
+        raise Problem('bak_busy', status=409)
+    number = time.time_ns() // 1000
+    common.write_json(STORE + '/request.json', {'kind': kind, 'by': by_name(req), 'id': number, **more})
+    Work(kind, by_name(req), number)
+    r = run('systemd-run', '--unit=' + UNIT, '--collect', '--quiet', '--description=FTPAdmin backup', f'--property=RuntimeMaxSec={LIMIT}',
+            '/usr/bin/python3', '-I', '/opt/ftpadmin/libexec/backup-helper', 'job')
+    if r.returncode != 0:
+        common.write_json(JOB, {'id': number, 'kind': kind, 'running': False, 'ok': False, 'error': 'bak_failed'})
+        raise RuntimeError('systemd-run: ' + r.stderr.strip()[:300])
+    return {'id': number}
+
+
+def updating():
+    return run('systemctl', 'is-active', UPDATE_UNIT).returncode == 0
+
+
+def by_name(req):
+    return str(req.get('by', ''))[:32]
+
+
+# ---------- making, sending and trying ----------
+
+def make_and_send(w, by, ids=(), planned=False):
+    r = {'time': int(time.time()), 'by': by, 'planned': planned, 'targets': []}
+    try:
+        s = common.state()
+        to = [t for t in s['targets'] if (t['id'] in ids if ids else t['enabled'])]
+        if not to:
+            raise Problem('bak_nowhere')
+        if not s['passwords']:
+            raise Problem('bak_no_password')
+        step = w.step(3 + len(to))
+        m, path = content.build(s['passwords'][0], s['files'], step)
+        base = os.path.dirname(path)
+        try:
+            r.update(file=m['file'], size=os.path.getsize(path), files=m['files'], skipped=m['skipped'][:20])
+            digest = hashlib.sha256()
+            with open(path, 'rb') as f:
+                for block in iter(lambda: f.read(1 << 20), b''):
+                    digest.update(block)
+            with common.workdir() as side:
+                beside = [private(f"{side}/{m['file']}.sha256", f"{digest.hexdigest()}  {m['file']}\n"), private(f"{side}/{common.guide_name(m['file'])}", content.guide(m))]
+                for i, t in enumerate(to):
+                    step(4 + i, 'send', t['name'])
+                    began, x = time.time(), {'name': t['name']}
+                    try:
+                        send(t, [path] + beside, r, s, x)
+                    except Exception as e:
+                        x['error'], x['detail'] = common.split(e)
+                        note(f"backup to {t['name']}: {x['error']} {x['detail']}", syslog.LOG_ERR)
+                    x['seconds'] = int(time.time() - began)
+                    r['targets'].append(x)
+                    with edit_log() as entries:
+                        entries['last'][t['id']] = {'time': int(began), 'size': r['size'], **{k: x[k] for k in ('error', 'detail') if k in x}}
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+            if base != WORK:
+                with contextlib.suppress(OSError):
+                    os.rmdir(base)
+        if any('error' in x for x in r['targets']):
+            raise Problem('bak_not_everywhere')
+    except Exception as e:
+        key, detail = common.split(e)
+        if key != 'bak_not_everywhere':
+            r.update(error=key, detail=detail)
+        raise Problem(key, detail)
+    finally:
+        common.add_log('runs', r)
+        common.audit(by, 'backup' if run_ok(r) else 'backup_failed', r.get('file', ''))
+
+
+def run_ok(r):
+    return 'error' not in r and not any('error' in x for x in r['targets'])
+
+
+def send(t, files, r, s, x):
+    with places.place(t) as p:
+        for f in files:
+            p.put(f, os.path.basename(f))
+        there = p.list()
+        if there.get(r['file']) != r['size']:
+            raise Problem('bak_not_there')
+        # The backup is safe, old ones can go. A failure here does not make the backup a bad one.
+        for name in outdated(there, r['file'], s['keep'], s['keepDays'], time.time()):
+            try:
+                p.remove(name)
+            except Problem as e:
+                x['old'] = e.detail or e.key
+                break
+            x.setdefault('removed', []).append(name)
+            for c in common.companions(name):
+                if c in there:
+                    with contextlib.suppress(Problem):
+                        p.remove(c)
+
+
+def outdated(names, sent, keep, days, now):
+    """Backups of this server that can go. The one just sent and the newest one always stay, and so
+    does everything that is not a backup of this server."""
+    mine = []
+    for n in names:
+        host, at = common.backup_time(n)
+        if host == common.host_name():
+            mine.append((0 if at > now + 86400 else at, n))  # the clock was wrong
+    mine.sort(reverse=True)
+    return [n for i, (at, n) in enumerate(mine) if i and n != sent and (i >= keep or days and now - at > days * 86400)]
+
+
+def fetch(id_, name):
+    """Fetches a backup of a place, the newest one of the first place when nothing is chosen."""
+    s = common.state()
+    chosen = [t for t in s['targets'] if (t['id'] == id_ if id_ else t['enabled'])]
+    if not chosen:
+        raise Problem('bak_no_target' if id_ else 'bak_nowhere')
+    problem, newest = None, None
+    for t in chosen:
+        try:
+            with places.place(t) as p:
+                there = p.list()
+                mine = sorted((common.backup_time(n)[1], n) for n in there if common.backup_time(n)[0] == common.host_name())
+                pick = name or (mine[-1][1] if mine else None)
+                if pick not in there or not common.backup_time(pick)[0]:
+                    raise Problem('bak_none_there')
+                if name or not newest or common.backup_time(pick)[1] > common.backup_time(newest[1])[1]:
+                    newest = (t, pick, there[pick])
+        except Problem as e:
+            problem = problem or e
+    if not newest:
+        raise problem
+    t, pick, size = newest
+    base = common.area(size)
+    folder = f'{FILES}/' if base == STORE else base + '/'
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    token = secrets.token_hex(16)
+    path = f'{folder}{token}.enc'
+    try:
+        with places.place(t) as p:
+            p.get(pick, path)
+        os.chmod(path, 0o600)
+        if os.path.getsize(path) != size:
+            raise Problem('bak_transfer', f'{os.path.getsize(path)} / {size}')
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+        raise
+    return t, pick, remember(token, path, pick)
+
+
+def remember(token, path, name, size=None):
+    common.write_json(f'{FILES}/{token}.json', {'path': path, 'name': name, 'size': size, 'at': int(time.time())})
+    return token
+
+
+def prepared(token):
+    if not isinstance(token, str) or not TOKEN.fullmatch(token):
+        raise Problem('bad_request', status=400)
+    f = common.read_json(f'{FILES}/{token}.json', None)
+    if not f or not os.path.isfile(f['path']):
+        raise Problem('bak_file_gone', status=404)
+    return f
+
+
+def discard(token):
+    f = common.read_json(f'{FILES}/{token}.json', None)
+    for p in ([f['path']] if f else []) + [f'{FILES}/{token}.json']:
+        with contextlib.suppress(OSError):
+            os.unlink(p)
+
+
+def try_backup(w, by, id_='', name=''):
+    """Fetches a backup and checks that it can be restored. Nothing is changed."""
+    step, checks, trial = w.step(2), [], {'time': int(time.time()), 'by': by, 'file': name, 'target': '', 'ok': False}
+    token = None
+
+    def add(what, ok, detail=''):
+        checks.append({'what': what, 'ok': bool(ok), 'detail': str(detail)[:400]})
+        return ok
+    try:
+        step(1, 'fetch')
+        try:
+            t, trial['file'], token = fetch(id_, name)
+            trial['target'] = t['name']
+            size = os.path.getsize(prepared(token)['path'])
+            add('fetch', True, common.size_text(size))
+        except Exception as e:
+            trial['target'] = next((t['name'] for t in common.state()['targets'] if t['id'] == id_), '')
+            add('fetch', False, ': '.join(x for x in common.split(e) if x))
+        if token:
+            step(2, 'check')
+            with common.workdir() as work:
+                examine(prepared(token)['path'], work, add)
+        trial['ok'] = all(c['ok'] for c in checks)
+    finally:
+        if token:
+            discard(token)
+        trial['checks'] = checks
+        common.add_log('trials', trial)
+        common.audit(by, 'backup_checked' if trial['ok'] else 'backup_check_failed', trial['file'])
+    if not trial['ok']:
+        raise Problem('bak_check')
+
+
+def examine(path, work, add):
+    into = work + '/in'
+    try:
+        m = content.read(path, common.state()['passwords'], into)
+    except Exception as e:
+        key, detail = common.split(e)
+        if key == 'bak_wrong_password':
+            return add('password', False, key)
+        add('password', True)
+        return add('files', False, f'{key}: {detail}')
+    add('password', True)
+    add('files', True, f"{m['entries']} · {common.size_text(m['bytes'])}" if m['files'] is not None else m['entries'])
+    try:
+        counts = {}
+        for db in ('ftpadmin', 'pureftpd'):
+            have = content.rows(f'{into}/database/{db}.data.sql')
+            counts.update({f'{db}.{t}': have.get(t, 0) for t in content.tables(f'{into}/database/{db}.structure.sql')})
+        add('database', True, len(counts))
+        add('rows', counts == m['counts'], sum(counts.values()))
+        add('admin', counts.get('ftpadmin.admins'), counts.get('ftpadmin.admins', 0))
+    except Exception as e:
+        add('database', False, ': '.join(common.split(e)))
+    try:
+        with open(into + '/state/backup.json') as f:
+            s = json.load(f)
+        add('secrets', s['passwords'] and s['keys'], len(s['targets']))
+    except (OSError, ValueError, KeyError) as e:
+        add('secrets', False, e)
+    try:
+        restore.value(into, 'base_dir', r'/[A-Za-z0-9._/-]+')
+        add('config', True)
+    except (OSError, Problem) as e:
+        add('config', False, e)
+    add('ftp_config', os.path.isfile(into + '/etc/pure-ftpd/pureftpd-mysql.conf'))
+    if m['samba'] is not None:
+        try:
+            users = content.samba_users(into + '/samba')
+            add('samba', len(users) == m['samba'], len(users))
+        except Exception as e:
+            add('samba', False, e)
+
+
+def make_file(w, by):
+    s = common.state()
+    m, path = content.build(s['passwords'][0] if s['passwords'] else '', s['files'], w.step(3))
+    token = secrets.token_hex(16)
+    target = f'{os.path.dirname(path)}/{token}.enc' if os.path.dirname(path) != WORK else f'{FILES}/{token}.enc'
+    os.makedirs(FILES, mode=0o700, exist_ok=True)
+    os.rename(path, target)
+    remember(token, target, m['file'])
+    common.audit(by, 'backup_download', m['file'])
+    w.save(token=token, file=m['file'])
+
+
+def fetch_file(w, by, id_, name):
+    w.step(1)(1, 'fetch')
+    _, name, token = fetch(id_, name)
+    w.save(token=token, file=name)
+
+
+def restore_file(w, by, token, password, parts):
+    m, notes = restore.restore(prepared(token)['path'], [password] + common.state()['passwords'], by, parts, w.step(restore.STEPS))
+    discard(token)
+    w.save(notes=notes, restart='app' in parts, file=m['file'])
+
+
+def do_job():
+    path = STORE + '/request.json'
+    r = common.read_json(path, None)
+    if not r:
+        return
+    os.unlink(path)
+    by = r['by']
+    works = {'run': lambda w: make_and_send(w, by, r['ids']), 'check': lambda w: try_backup(w, by, r['target'], r['name']), 'make': lambda w: make_file(w, by),
+             'fetch': lambda w: fetch_file(w, by, r['target'], r['name']), 'restore': lambda w: restore_file(w, by, r['token'], r['password'], r['parts'])}
+    execute(r['kind'], by, works[r['kind']], r['id'], wait=True)
+
+
+# ---------- the schedule ----------
+
+def moment(plan, now, past):
+    """The last planned moment before now, or the next one after it."""
+    if plan['every'] not in ('day', 'week'):
+        return None
+    hour, minute = (int(x) for x in plan['time'].split(':'))
+    d = time.localtime(now)
+    for i in range(9):
+        at = int(time.mktime((d.tm_year, d.tm_mon, d.tm_mday + (-i if past else i), hour, minute, 0, 0, 0, -1)))
+        if (at <= now) == past and (plan['every'] == 'day' or (time.localtime(at).tm_wday + 1) % 7 == plan['day']):
+            return at
+    return None
+
+
+def due(now):
+    """Whether a planned backup or check is needed now. A backup interrupted for example by a restart
+    left no record and is made again, at most three times."""
+    s, entries = common.state(), common.log()
+    at = moment(s['plan'], now, True)
+    if at is None:
+        return None
+    if at > s['plan']['since'] and not any(r.get('planned') and r['time'] >= at for r in entries['runs']):
+        tries = s['tries'] if s['tries'].get('at') == at else {'at': at, 'n': 0}
+        if tries['n'] >= 3:
+            return None
+        with edit_state() as s:
+            s['tries'] = {'at': at, 'n': tries['n'] + 1}
+        return 'run'
+    if s['verify'] == 'week' and any(run_ok(r) for r in entries['runs']):
+        if not entries['trials'] or now - entries['trials'][0]['time'] > 7 * 86400 - 3600:
+            return 'check'
+    return None
+
+
+def tick():
+    tidy()
+    if busy() or job()['running'] or updating():
+        return
+    kind = due(time.time())
+    if kind == 'run':
+        execute('run', PLAN, lambda w: make_and_send(w, PLAN, planned=True))
+        if common.state()['verify'] == 'after':
+            kind = 'check'
+    if kind == 'check':
+        execute('check', PLAN, lambda w: try_backup(w, PLAN))
+
+
+def tidy():
+    """Removes prepared files after 12 hours and what an interrupted work has left behind."""
+    try:
+        with common.locked(JOB_LOCK, wait=False):
+            known = set()
+            for p in glob.glob(FILES + '/*.json'):
+                f = common.read_json(p, {'path': '', 'at': 0})
+                newest = max([f['at']] + [os.path.getmtime(f['path'])] if os.path.exists(f['path']) else [f['at']])
+                if time.time() - newest > KEEP:
+                    discard(os.path.basename(p)[:-5])
+                else:
+                    known.add(f['path'])
+            places_ = [WORK, FILES] + [r + '/' + common.SCRATCH for r in common.samba_settings()['roots']]
+            for d in places_:
+                if os.path.isdir(d) and not os.path.islink(d) and os.lstat(d).st_uid == 0:
+                    for name in os.listdir(d):
+                        p = f'{d}/{name}'
+                        if p not in known and not name.endswith('.json') and time.time() - os.lstat(p).st_mtime > 600:  # a try may be running
+                            shutil.rmtree(p, ignore_errors=True) if os.path.isdir(p) and not os.path.islink(p) else os.unlink(p)
+    except Problem:
+        pass
+
+
+# ---------- requests of the interface ----------
+
+def text(req, key, limit=400, default=None):
+    v = req.get(key, default)
+    if not isinstance(v, str) or len(v) > limit:
+        raise Problem('bad_request', key, 400)
+    return v
+
+
+def public(t, last):
+    out = {k: v for k, v in t.items() if k not in SECRETS}
+    out.update(hasPassword=bool(t['password']), hasKey=bool(t['key']), hasClientKey=bool(t['clientKey']), last=last.get(t['id']),
+               hostKeyPrint=places.key_print(t['hostKey']) if t['hostKey'] else '')
+    return out
+
+
+def find(s, req):
+    t = next((t for t in s['targets'] if t['id'] == req.get('id')), None)
+    if not t:
+        raise Problem('bak_no_target', status=404)
+    return t
+
+
+def merged(s, req):
+    """A place from the form. Its passwords and keys come only from the saved one."""
+    v = req.get('target')
+    if not isinstance(v, dict):
+        raise Problem('bad_request', status=400)
+    old = find(s, req) if req.get('id') else None
+    t = {**FIELDS, **(old or {})}
+    for k in ('kind', 'name', 'path', 'host', 'user', 'sshCert', 'tlsCheck', 'ca', 'pin', 'share', 'domain'):
+        given = v.get(k, '') or ''
+        if not isinstance(given, str) or len(given) > 20000:
+            raise Problem('bak_field', k, field=k)
+        t[k] = given.strip()
+    for k in ('enabled', 'passive', 'implicit', 'smbEncrypt'):
+        t[k] = v.get(k) is True
+    t['port'] = v['port'] if type(v.get('port')) is int else 0
+    if t['kind'] == 'folder':
+        t.update(host='', port=0, user='', path=t['path'].rstrip('/') or '/')
+    t['name'] = t['name'] or t['host'] or t['path']
+    t['name'] = t['name'][:80]
+    t['pin'] = t['pin'].replace(':', '').lower()
+    t['tlsCheck'] = t['tlsCheck'] or 'system'
+    password = v.get('newPassword')
+    if password is not None and (not isinstance(password, str) or len(password) > 500 or places.CONTROL.search(password)):
+        raise Problem('bak_field', 'password', field='password')
+    if old:
+        moved = any(t[k] != old[k] for k in ('kind', 'host', 'port'))
+        if moved and old['kind'] != 'folder':
+            t['hostKey'] = ''
+            if old['password'] and not password:  # it must not be sent to another server
+                raise Problem('bak_password_again', field='password')
+    if password:
+        t['password'] = password
+    places.check(t)
+    return t, old
+
+
+def do_status(req):
+    s, entries, now = common.state(), common.log(), time.time()
+    smb = common.have('smbclient') is not None
+    zone = os.path.realpath('/etc/localtime').partition('/zoneinfo/')[2] or time.strftime('%Z')
+    runs, trials = entries['runs'], entries['trials']
+    return {'targets': [public(t, entries['last']) for t in s['targets']], 'runs': runs[:40], 'trials': trials[:8], 'job': job(),
+            'settings': {'plan': {k: s['plan'][k] for k in ('every', 'day', 'time')}, **{k: s[k] for k in ('keep', 'keepDays', 'verify', 'files')}},
+            'hasPassword': bool(s['passwords']), 'next': moment(s['plan'], now, False), 'now': time.strftime('%H:%M'), 'zone': zone, 'host': common.host_name(),
+            'smb': smb, 'folder': common.DEFAULT_FOLDER, 'before': common.BEFORE, 'ports': places.PORTS, 'roots': content.shared_folders(), **trouble(entries)}
+
+
+def trouble(entries):
+    return {'problem': bool(entries['runs'] and not run_ok(entries['runs'][0]) or entries['trials'] and not entries['trials'][0]['ok'])}
+
+
+def do_job_state(req):
+    return {'job': job(), **trouble(common.log())}
+
+
+def do_settings(req):
+    v = req.get('settings')
+    p = v.get('plan') if isinstance(v, dict) else None
+    good = isinstance(p, dict) and p.get('every') in ('off', 'day', 'week') and type(p.get('day')) is int and 0 <= p['day'] <= 6 \
+        and isinstance(p.get('time'), str) and re.fullmatch(r'([01]\d|2[0-3]):[0-5]\d', p['time']) \
+        and type(v.get('keep')) is int and 1 <= v['keep'] <= 1000 and type(v.get('keepDays')) is int and 0 <= v['keepDays'] <= 3650 \
+        and v.get('verify') in ('off', 'after', 'week') and isinstance(v.get('files'), bool)
+    if not good:
+        raise Problem('bad_request', status=400)
+    with edit_state() as s:
+        plan = {k: p[k] for k in ('every', 'day', 'time')}
+        if plan != {k: s['plan'][k] for k in plan}:
+            s['plan'] = {**plan, 'since': int(time.time())}  # nothing before the change is missing
+        s.update({k: v[k] for k in ('keep', 'keepDays', 'verify', 'files')})
+    return {'audit': ['backup_settings', plan['every'] + (' ' + plan['time'] if plan['every'] != 'off' else '')]}
+
+
+def do_password(req):
+    p = text(req, 'password', 200)
+    if len(p) < 10:
+        raise Problem('bak_password_short', field='password')
+    if places.CONTROL.search(p):
+        raise Problem('password_invalid', field='password')
+    with edit_state() as s:
+        s['passwords'] = ([p] + [x for x in s['passwords'] if x != p])[:MAX_PASSWORDS]  # older ones still open older backups
+    return {'audit': ['backup_password', '']}
+
+
+def do_save(req):
+    with edit_state() as s:
+        t, old = merged(s, req)
+        if old:
+            s['targets'][s['targets'].index(old)] = t
+        else:
+            if len(s['targets']) >= MAX_PLACES:
+                raise Problem('bak_many')
+            t['id'] = secrets.token_hex(6)
+            s['targets'].append(t)
+    return {'target': public(t, common.log()['last']), 'audit': ['backup_target', t['name']]}
+
+
+def do_switch(req):
+    with edit_state() as s:
+        t = find(s, req)
+        t['enabled'] = not t['enabled']
+    return {'audit': ['backup_target', t['name']]}
+
+
+def do_delete(req):
+    with edit_state() as s:
+        t = find(s, req)
+        s['targets'].remove(t)
+    with edit_log() as entries:
+        entries['last'].pop(t['id'], None)
+    return {'audit': ['backup_target_delete', t['name']]}
+
+
+def do_try(req):
+    """Writes, lists, reads and removes a small file. Says exactly how far it got."""
+    s = common.state()
+    t = merged(s, req)[0] if req.get('target') else find(s, req)
+    out = {'works': False, 'steps': []}
+    if t['kind'] in ('sftp', 'scp') and not t['hostKey']:
+        try:
+            out['hostKey'] = places.key_print(places.scan_host_key(t['host'], t['port']))
+            return {'result': {**out, 'error': 'bak_no_host_key', 'detail': ''}}
+        except Problem as e:
+            return {'result': {**out, 'error': e.key, 'detail': e.detail}}
+    p = None
+    try:
+        p = places.place(t)
+        name, data = f'.FTPAdmin-test-{secrets.token_hex(6)}', secrets.token_bytes(1000)
+        with common.workdir() as work, p:
+            out['steps'].append('open')
+            p.put(private(work + '/a', data), name)
+            out['steps'].append('write')
+            try:
+                if t['kind'] in ('smb', 'folder', 'sftp', 'scp') and p.list().get(name) != len(data):
+                    raise Problem('bak_not_there')
+                p.list()
+                out['steps'].append('list')
+                p.get(name, work + '/b')
+                with open(work + '/b', 'rb') as f:
+                    if f.read() != data:
+                        raise Problem('bak_transfer')
+                out['steps'].append('read')
+            finally:
+                p.remove(name)
+            out['steps'].append('remove')
+        out['works'] = True
+    except Exception as e:
+        out['error'], out['detail'] = common.split(e)
+    if p is not None and p.seen:
+        out['pin'] = places.fingerprint(p.seen)
+        with contextlib.suppress(Exception):
+            out['cert'] = places.certificate(p.seen)
+    return {'result': out}
+
+
+def change(req, act, name, action='backup_key'):
+    """Changes the keys of a saved place."""
+    os.makedirs(WORK, mode=0o700, exist_ok=True)
+    with common.workdir() as tmp:
+        with edit_state() as s:
+            t = find(s, req)
+            act(t, tmp)
+    return {'target': public(t, common.log()['last']), 'audit': [action, t['name']]}
+
+
+def do_host_trust(req):
+    """The key is asked for again and must be the one that was shown."""
+    t = find(common.state(), req)
+    key = places.scan_host_key(t['host'], t['port'])
+    if places.key_print(key) != text(req, 'text'):
+        raise Problem('bak_host_key', places.key_print(key))
+    return change(req, lambda t, tmp: t.update(hostKey=key), 'host', 'backup_host_trust')
+
+
+def do_host_forget(req):
+    return change(req, lambda t, tmp: t.update(hostKey=''), 'host', 'backup_host_trust')
+
+
+def do_key_new(req):
+    def act(t, tmp):
+        r = run('ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'FTPAdmin-backup', '-f', tmp + '/new') if common.have('ssh-keygen') else None
+        if r is None or r.returncode != 0:
+            raise Problem('bak_tool', 'openssh-clients')
+        with open(tmp + '/new') as k, open(tmp + '/new.pub') as p:
+            t.update(key=k.read(), pub=p.read().strip(), keyPass='', sshCert='')
+    return change(req, act, 'key')
+
+
+def do_key_own(req):
+    key, password = text(req, 'text', 20000), text(req, 'password', 500, '')
+    if places.KEY_WORD not in key:
+        raise Problem('bak_key')
+
+    def act(t, tmp):
+        t.update(pub=places.public_key(key, password, tmp), key=key, keyPass=password, sshCert='')
+    return change(req, act, 'key')
+
+
+def do_key_get(req):
+    t = find(common.state(), req)
+    if not t['key']:
+        raise Problem('bak_key')
+    return {'text': places.ssh_key_text(t['key']), 'audit': ['backup_key_download', t['name']]}
+
+
+def do_key_forget(req):
+    return change(req, lambda t, tmp: t.update(key='', keyPass='', pub='', sshCert=''), 'key')
+
+
+def do_cert_new(req):
+    def act(t, tmp):
+        t['clientCert'], t['clientKey'] = places.new_certificate(tmp)
+        t['clientCertInfo'] = places.certificate(t['clientCert'].encode(), 'PEM')
+    return change(req, act, 'cert')
+
+
+def do_cert_own(req):
+    given, password = text(req, 'text', 40000), text(req, 'password', 500, '')
+
+    def act(t, tmp):
+        t['clientCert'], t['clientKey'] = places.own_certificate(given, password, tmp)
+        t['clientCertInfo'] = places.certificate(t['clientCert'].encode(), 'PEM')
+    return change(req, act, 'cert')
+
+
+def do_cert_forget(req):
+    return change(req, lambda t, tmp: t.update(clientCert='', clientKey='', clientCertInfo=None), 'cert')
+
+
+def do_list(req):
+    with places.place(find(common.state(), req)) as p:
+        there = p.list()
+    out = []
+    for name, size in there.items():
+        host, at = common.backup_time(name)
+        if host:
+            out.append({'name': name, 'size': size, 'time': at, 'host': host, 'mine': host == common.host_name()})
+    return {'files': sorted(out, key=lambda b: b['time'], reverse=True)[:500]}
+
+
+def backup_name(req, empty=False):
+    name = text(req, 'name', 200, '')
+    if not (empty and name == '') and not common.backup_time(name)[0]:
+        raise Problem('bad_request', status=400)
+    return name
+
+
+def do_remove(req):
+    name = backup_name(req)
+    if busy():
+        raise Problem('bak_busy', status=409)
+    with places.place(find(common.state(), req)) as p:
+        there = p.list()
+        if name not in there:
+            raise Problem('bak_none_there', status=404)
+        p.remove(name)
+        for c in common.companions(name):
+            if c in there:
+                with contextlib.suppress(Problem):
+                    p.remove(c)
+    return {'audit': ['backup_delete', name]}
+
+
+def do_guide(req):
+    with open(common.APP + '/VERSION') as f:
+        version = f.read().strip()
+    m = {'file': f'FTPAdmin-backup-{common.host_name()}-DATE-TIME.tar.gz.enc', 'host': common.host_name(), 'version': version, 'iter': content.ITER, 'made': int(time.time()),
+         'base': common.base_folder(), 'roots': content.shared_folders(), 'files': 0 if common.state()['files'] else None}
+    return {'text': content.guide(m), 'name': 'FTPAdmin-RESTORE.md'}
+
+
+def do_forget(req):
+    name, entry = text(req, 'name'), req.get('entry')
+    if name not in ('runs', 'trials'):
+        raise Problem('bad_request', status=400)
+    with edit_log() as entries:
+        entries[name] = [r for r in entries[name] if entry is not None and r['id'] != entry]
+    return {'audit': ['backup_clear', name]}
+
+
+def do_run(req):
+    s = common.state()
+    ids = req.get('ids') or []
+    if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+        raise Problem('bad_request', status=400)
+    if not s['passwords']:
+        raise Problem('bak_no_password')
+    if not any(t['id'] in ids if ids else t['enabled'] for t in s['targets']):
+        raise Problem('bak_nowhere')
+    return start(req, 'run', ids=ids)
+
+
+def do_check(req):
+    return start(req, 'check', target=text(req, 'id', default=''), name=backup_name(req, True))
+
+
+def do_make(req):
+    if not common.state()['passwords']:
+        raise Problem('bak_no_password')
+    return start(req, 'make')
+
+
+def do_fetch(req):
+    find(common.state(), req)
+    return start(req, 'fetch', target=req['id'], name=backup_name(req))
+
+
+def do_upload(req):
+    """Without a token starts a file of the given size, with one adds the part that follows."""
+    if 'token' not in req:
+        size = req.get('size')
+        if type(size) is not int or size < 1:
+            raise Problem('bad_request', status=400)
+        base = common.area(size)
+        folder = FILES if base == STORE else base
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        os.makedirs(FILES, mode=0o700, exist_ok=True)
+        token = secrets.token_hex(16)
+        private(f'{folder}/{token}.enc', b'')
+        return {'token': remember(token, f'{folder}/{token}.enc', 'upload.tar.gz.enc', size)}
+    f = prepared(req['token'])
+    offset = req.get('offset')
+    if f['size'] is None or type(offset) is not int:
+        raise Problem('bad_request', status=400)
+    with open(f['path'], 'r+b') as out:
+        fcntl.flock(out, fcntl.LOCK_EX)
+        if not 0 <= offset <= os.fstat(out.fileno()).st_size:
+            raise Problem('bad_request', status=400)
+        out.seek(offset)
+        out.truncate()
+        for block in iter(lambda: sys.stdin.buffer.read(1 << 18), b''):
+            offset += len(block)
+            if offset > f['size']:
+                raise Problem('bad_request', status=400)
+            out.write(block)
+    return {'size': offset}
+
+
+def do_download(req):
+    f = prepared(req.get('token'))
+    return {'name': f['name'], 'size': os.path.getsize(f['path']), 'path': f['path']}
+
+
+def do_look(req):
+    f, password = prepared(req.get('token')), text(req, 'password', 200, '')
+    if f['size'] is not None and os.path.getsize(f['path']) != f['size']:
+        raise Problem('bak_damaged')
+    if busy():
+        raise Problem('bak_busy', status=409)
+    m = content.read(f['path'], [password] + common.state()['passwords'])
+    if f['size'] is not None:
+        remember(req['token'], f['path'], m['file'], f['size'])
+    return {'admins': m['counts'].get('ftpadmin.admins', 0), 'accounts': m['counts'].get('pureftpd.ftpd', 0),
+            **{k: m[k] for k in ('made', 'host', 'version', 'files', 'bytes', 'samba', 'signed', 'roots')}}
+
+
+def do_restore(req):
+    prepared(req.get('token'))
+    parts = [p for p in restore.PARTS if req.get(p) is True]
+    if not parts:
+        raise Problem('bad_request', status=400)
+    return start(req, 'restore', token=req['token'], password=text(req, 'password', 200, ''), parts=parts)
+
+
+ACTIONS = {n[3:]: f for n, f in list(globals().items()) if n.startswith('do_') and n not in ('do_job', 'do_job_state')}
+ACTIONS['job'] = do_job_state
+
+
+# ---------- the command line ----------
+
+MESSAGES = {
+    'bak_wrong_password': 'the password does not fit', 'bak_not_backup': 'this is not a backup of FTPAdmin', 'bak_damaged': 'the backup is damaged',
+    'bak_busy': 'another backup or restore is running', 'bak_space': 'there is not enough free space', 'bak_newer': 'the backup is from a newer FTPAdmin, update FTPAdmin first',
+    'bak_no_admin': 'there is no administrator in the backup', 'bak_database': 'the database could not be copied, nothing was changed', 'bak_no_password': 'no password of the backups is set',
+    'bak_nowhere': 'no place for backups is switched on', 'bak_not_everywhere': 'the backup has not reached every place', 'bak_no_files': 'files of people are not in this backup',
+    'bak_no_samba': 'Samba is not in this backup', 'bak_tool': 'a program is missing, install it with: dnf install', 'bak_file_gone': 'the file does not exist',
+    'bak_restore_back': 'the restore failed and the previous state was returned', 'bak_restore_broken': 'the restore failed and the previous state could not be returned completely',
+    'bak_files_back': 'the settings were restored, but not all files'}
+
+
+def password_from(file):
+    if file:
+        with open(file, encoding='utf-8') as f:
+            return f.readline().rstrip('\r\n')
+    if not sys.stdin.isatty():
+        return sys.stdin.readline().rstrip('\r\n')
+    return getpass.getpass('Password of the backup: ', sys.stderr)
+
+
+def command_restore(args):
+    usage = 'Usage: ftpadmin restore FILE [--yes] [--only app|samba|files] [--password-file FILE]'
+    file, yes, only, password_file = None, False, None, None
+    while args:
+        a = args.pop(0)
+        if a == '--yes':
+            yes = True
+        elif a in ('--only', '--password-file') and args:
+            v = args.pop(0)
+            only, password_file = (v, password_file) if a == '--only' else (only, v)
+        elif file is None and not a.startswith('-'):
+            file = os.path.abspath(a)
+        else:
+            sys.exit(usage)
+    if not file or only not in (None, *restore.PARTS):
+        sys.exit(usage)
+    password = password_from(password_file)
+    m = content.read(file, [password])
+    print(f"\nBackup:     {m['file']}\nMade:       {time.strftime('%Y-%m-%d %H:%M:%S %Z', time.localtime(m['made']))} on {m['host']}, {'this server' if m['signed'] else 'another server or installation'}"
+          f"\nFTPAdmin:   {m['version']}, administrators: {m['counts'].get('ftpadmin.admins', 0)}, FTP accounts: {m['counts'].get('pureftpd.ftpd', 0)}"
+          f"\nSamba:      {'not in it' if m['samba'] is None else 'users: %d' % m['samba']}"
+          f"\nFiles:      {'not in it' if m['files'] is None else '%d, %s, %s' % (m['files'], common.size_text(m['bytes']), ', '.join(m['roots']))}")
+    for s in m['skipped'][:20]:
+        print('Left out:   ' + s)
+    if not yes:
+        print('\nNothing was changed. Run the command again with --yes to restore it.')
+        return
+
+    def ask_root():
+        if 'MYSQL_PWD' in os.environ:
+            return os.environ['MYSQL_PWD']
+        return getpass.getpass('MariaDB root password, to create the database user of Pure-FTPd: ', sys.stderr) if sys.stdin.isatty() else None
+
+    def act(w):
+        def step(n, name, what=''):
+            w.step(restore.STEPS)(n, name, what)
+            print({'open': '\nOpening the backup', 'before': 'Saving what is here now', 'app_back': 'Restoring FTPAdmin and FTP accounts', 'samba_back': 'Restoring Samba',
+                   'files_back': 'Restoring files', 'done': 'Finishing'}[name], flush=True)
+        _, notes = restore.restore(file, [password], 'root', [only] if only else list(restore.PARTS), step, trusted=True, ask_root=ask_root)
+        w.save(notes=notes)
+        for n in notes:
+            print('NOTE: ' + n)
+    execute('restore', 'root', act)
+    print(f'\nThe backup was restored. What was here before is in {common.BEFORE}')
+
+
+def main():
+    os.umask(0o077)
+    syslog.openlog('ftpadmin-backup', 0, syslog.LOG_AUTHPRIV)
+    if os.geteuid() != 0:
+        sys.exit('Run this as root.')
+    for d in (STORE, WORK, FILES):
+        os.makedirs(d, mode=0o700, exist_ok=True)
+    if len(sys.argv) > 1:  # sudo allows no arguments, only root gets here
+        what = sys.argv[1]
+        try:
+            if what == 'tick':
+                tick()
+            elif what == 'job':
+                do_job()
+            elif what == 'restore':
+                command_restore(sys.argv[2:])
+            elif what == 'backup' and len(sys.argv) == 2:
+                execute('run', 'root', lambda w: make_and_send(w, 'root'))
+                r = common.log()['runs'][0]
+                print(f"{r['file']}, {common.size_text(r['size'])}: " + ', '.join(x['name'] for x in r['targets']))
+            else:
+                sys.exit(2)
+        except Exception as e:
+            key, detail = common.split(e)
+            if what in ('tick', 'job'):
+                return  # the result is kept for the interface
+            sys.exit(f"ERROR: {MESSAGES.get(key, key)} {detail}".strip())
+        return
+    f = None
+    try:
+        req = json.loads(sys.stdin.buffer.readline(1 << 18))
+        if not isinstance(req, dict) or req.get('action') not in ACTIONS:
+            raise Problem('bad_request', status=400)
+        out = ACTIONS[req['action']](req)
+        if 'audit' in out:
+            note(f"{out['audit'][0]} {out['audit'][1]!r} by {by_name(req)!r}")
+        if req['action'] == 'download':
+            f = open(out.pop('path'), 'rb')
+        out.setdefault('ok', True)
+    except Problem as p:
+        out = {'error': p.key, 'detail': p.detail, 'status': p.status, 'field': p.field}
+    except ValueError:
+        out = {'error': 'bad_request', 'status': 400}
+    except Exception as e:  # details go to the system log, not to the browser
+        note(f'{type(e).__name__}: {e}', syslog.LOG_ERR)
+        out = {'error': 'bak_failed', 'status': 500}
+    sys.stdout.write(json.dumps(out, ensure_ascii=True) + '\n')
+    sys.stdout.flush()
+    if f:
+        with f, contextlib.suppress(BrokenPipeError):
+            shutil.copyfileobj(f, sys.stdout.buffer, 1 << 18)
+
+
+main()

@@ -95,7 +95,8 @@ SOCK="$(sql -e 'SELECT @@socket')"
 echo "[1/6] User and files"
 id ftpadmin &>/dev/null || useradd --system --user-group --home-dir /var/lib/ftpadmin --no-create-home --shell /sbin/nologin ftpadmin
 rm -rf /opt/ftpadmin.new; mkdir -p /opt/ftpadmin.new
-cp -r VERSION public src bin libexec /opt/ftpadmin.new/
+# The installer goes along: every backup holds the application, so that a server can be built from it.
+cp -r VERSION install.sh deploy public src bin libexec /opt/ftpadmin.new/
 chown -R root:root /opt/ftpadmin.new; chmod -R u=rwX,go=rX /opt/ftpadmin.new; chmod 755 /opt/ftpadmin.new/bin/ftpadmin /opt/ftpadmin.new/libexec/*-helper
 rm -rf /opt/ftpadmin.old; if [ -d /opt/ftpadmin ]; then mv /opt/ftpadmin /opt/ftpadmin.old; fi
 mv /opt/ftpadmin.new /opt/ftpadmin; rm -rf /opt/ftpadmin.old
@@ -103,6 +104,8 @@ ln -sf /opt/ftpadmin/bin/ftpadmin /usr/local/sbin/ftpadmin
 install -d -o root -g ftpadmin -m 750 /etc/ftpadmin
 install -d -o ftpadmin -g ftpadmin -m 700 /var/lib/ftpadmin /var/lib/ftpadmin/sessions
 install -d -o ftpadmin -g ftpadmin -m 750 /var/log/ftpadmin
+install -d -o root -g root -m 700 /var/lib/ftpadmin-backup
+[ -d /var/backups/FTPAdmin ] || install -D -d -o root -g root -m 700 /var/backups/FTPAdmin
 
 echo "[2/6] Database"
 sql < deploy/schema.sql
@@ -142,6 +145,7 @@ return [
     'cmd_log' => ['/usr/bin/sudo', '-n', '/usr/bin/tail', '-n', '1000', '/var/log/pureftpd.log'],
     'cmd_samba' => $SMB_CMD,
     'cmd_update' => ['/usr/bin/sudo', '-n', '/opt/ftpadmin/libexec/update-helper'],
+    'cmd_backup' => ['/usr/bin/sudo', '-n', '/opt/ftpadmin/libexec/backup-helper'],
 ];
 PHP
 )
@@ -184,7 +188,7 @@ sed -i -E 's/^MYSQLCrypt.*/MYSQLCrypt      crypt/; s/ipaccess LIKE "\\R"/"\\R" L
 chmod 600 $PURE
 touch /var/log/pureftpd.log
 
-echo "[4/6] sudo, PHP-FPM, Apache"
+echo "[4/6] sudo, PHP-FPM, Apache, schedule"
 visudo -cqf deploy/ftpadmin-sudoers || die "sudoers file is not valid"
 install -m 440 deploy/ftpadmin-sudoers /etc/sudoers.d/ftpadmin
 sed "s#@BASE@#$BASE#" deploy/ftpadmin-fpm.conf > /etc/php-fpm.d/ftpadmin.conf
@@ -202,6 +206,10 @@ fi
 chmod 644 /etc/php-fpm.d/ftpadmin.conf $HTTPD
 install -m 644 deploy/ftpadmin-logrotate /etc/logrotate.d/ftpadmin
 php-fpm -t; apachectl -t
+install -m 644 deploy/ftpadmin-backup.service deploy/ftpadmin-backup.timer /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now ftpadmin-backup.timer >/dev/null 2>&1 || echo "  WARNING: ftpadmin-backup.timer could not be started, backups run only by hand"
+if ! command -v sftp >/dev/null; then dnf -y install openssh-clients >/dev/null 2>&1 || echo "  Backups over SFTP and SCP need: dnf install openssh-clients"; fi
 systemctl enable php-fpm >/dev/null 2>&1 || true
 if [ -n "$UPGRADE" ]; then
   systemctl reload-or-restart php-fpm httpd
@@ -230,5 +238,6 @@ if [ "$SMB_CMD" != null ]; then
   su -s /bin/bash ftpadmin -c 'echo "{\"action\":\"shares\"}" | sudo -n /opt/ftpadmin/libexec/samba-helper' 2>/dev/null | grep -q '"ok": true' && echo "  Samba management: OK" || echo "  Samba management: FAILED, see journalctl -t ftpadmin-samba"
 fi
 su -s /bin/bash ftpadmin -c 'echo "{\"action\":\"status\"}" | sudo -n /opt/ftpadmin/libexec/update-helper' 2>/dev/null | grep -q '"ok": true' && echo "  live updates: OK" || echo "  live updates: FAILED, see journalctl -t ftpadmin-update"
+su -s /bin/bash ftpadmin -c 'echo "{\"action\":\"job\"}" | sudo -n /opt/ftpadmin/libexec/backup-helper' 2>/dev/null | grep -q '"ok": true' && echo "  backups: OK" || echo "  backups: FAILED, see journalctl -t ftpadmin-backup"
 W=$(sql -e "SELECT GROUP_CONCAT(User) FROM pureftpd.ftpd WHERE Password NOT LIKE '\$6\$%'"); [ "$W" = NULL ] || echo "  WARNING, these accounts need a new password: $W"
 echo "Done, version $(cat VERSION): https://$HOST/admin/"

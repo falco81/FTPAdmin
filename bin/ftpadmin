@@ -1,8 +1,12 @@
 #!/usr/bin/php
 <?php
 // Manages web admins: ftpadmin list | add NAME | passwd NAME | delete NAME | unblock
+// Backups: ftpadmin backup | restore FILE [--yes] [--only app|samba|files] [--password-file FILE]
 declare(strict_types=1);
 if (PHP_SAPI !== 'cli' || posix_geteuid() !== 0) { fwrite(STDERR, "Run this as root.\n"); exit(1); }
+if (in_array($argv[1] ?? '', ['backup', 'restore'], true)) { // from any folder, with the same terminal
+    exit(proc_close(proc_open(['/usr/bin/python3', '-I', '/opt/ftpadmin/libexec/backup-helper', ...array_slice($argv, 1)], [STDIN, STDOUT, STDERR], $pipes)));
+}
 require '/opt/ftpadmin/src/lib.php';
 function ask(string $q): string {
     fwrite(STDERR, $q);
@@ -15,7 +19,7 @@ function ask(string $q): string {
 }
 [, $cmd, $name] = $argv + [1 => '', 2 => ''];
 if (!in_array($cmd, ['list', 'add', 'passwd', 'delete', 'unblock'], true) || (!in_array($cmd, ['list', 'unblock'], true) && !preg_match('/^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/', $name))) {
-    fwrite(STDERR, "Usage: ftpadmin list | add NAME | passwd NAME | delete NAME | unblock\n"); exit(2);
+    fwrite(STDERR, "Usage: ftpadmin list | add NAME | passwd NAME | delete NAME | unblock | backup | restore FILE [--yes]\n"); exit(2);
 }
 $pw = getenv('MYSQL_PWD');
 try {
